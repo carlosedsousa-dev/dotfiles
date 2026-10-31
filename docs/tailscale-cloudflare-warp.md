@@ -270,9 +270,11 @@ conexão direta pela rede local naquele momento.
 
 ---
 
-## 6. Estado atual do UDP e DERP
+## 6. UDP e DERP: o WARP bloqueia o UDP do Tailscale
 
-O DNS e o control plane estão funcionando, mas o `netcheck` ainda informa:
+### 6.1 Sintoma
+
+Com o WARP conectado, o `netcheck` informa:
 
 ```text
 UDP: false
@@ -280,39 +282,73 @@ IPv4: no addr found
 Nearest DERP: unknown
 ```
 
-O DERP por TCP conecta normalmente:
+Com isso, o Tailscale tende a usar o relay DERP (TCP) em vez de conexão
+direta, o que aumenta a latência.
 
-```text
-derp-11 connected; connGen=1
+### 6.2 Causa raiz comprovada
+
+O teste decisivo foi desconectar **apenas o WARP**, deixando o Tailscale
+intocado:
+
+```bash
+sudo warp-cli disconnect
+sudo tailscale netcheck        # sem reiniciar o tailscaled
 ```
 
-Os testes mostraram que alguns servidores STUN funcionam:
+Resultado com o WARP fora:
 
 ```text
-stun.cloudflare.com:3478 -> funciona
-stun.l.google.com:3478   -> funciona
+UDP: true
+IPv4: yes, 179.42.88.235:7963
+IPv6: yes, [2801:80:2a00:2090::3007]:32949
+Nearest DERP: São Paulo
 ```
 
-Mas os STUNs do Tailscale/DERP testados não responderam quando roteados pela
-tabela do WARP:
+Ou seja: **o WARP é o que derruba o UDP do Tailscale.** Com o WARP desconectado
+o UDP e o STUN funcionam normalmente.
 
-```text
-derp11.tailscale.com:3478 -> timeout
-```
+O mecanismo: o tráfego do `tailscaled` é marcado com `fwmark 0x80000` e a regra
+`5205` o envia para a tabela `65743` (interface `CloudflareWARP`). O túnel e o
+firewall do WARP não encaminham adequadamente o UDP de descoberta/STUN do
+Tailscale, bloqueando a descoberta de caminhos diretos.
 
-Portanto, `UDP: false` é um problema separado do DNS. O funcionamento atual
-é:
+### 6.3 Consequência prática
 
 - DNS MagicDNS: funcionando;
-- control plane: funcionando após recuperação do `tailscaled`;
+- control plane: funcionando;
 - DERP por TCP: funcionando;
-- alguns peers locais: podem conectar diretamente;
-- descoberta de endpoint UDP público: ainda não confirmada;
-- peers remotos: podem usar DERP e apresentar maior latência.
+- **UDP público/direto: bloqueado pelo WARP** (só volta com o WARP fora);
+- peers remotos: caem em relay DERP e ficam mais lentos;
+- peers na mesma LAN: podem conectar diretamente.
 
-Não adicionar rotas permanentes para IPs individuais do DERP sem nova
-validação: o WARP também instala um firewall que pode descartar respostas que
-entrem pela interface física `br0`.
+Isso é uma troca inerente à política `WarpWithDnsOverHttps` da org. Não há
+como ter UDP direto do Tailscale *e* todo o tráfego passando pelo túnel WARP ao
+mesmo tempo. Para liberar o UDP, seria preciso colocar os IPs de STUN/DERP do
+Tailscale no **Split Tunnels (Exclude)** do perfil do Zero Trust — mudança de
+política, não local.
+
+### 6.4 Comando de restauração
+
+Se a rede parar de funcionar (WARP desconectado, regra sumida, DNS quebrado),
+um único comando restaura tudo **sem reiniciar nem desativar o Tailscale**:
+
+```bash
+restore-net          # rápido, sem senha: reconecta o WARP e repara a regra
+sudo restore-net     # completo: ainda força re-sonda e reafirma o DNS
+```
+
+O script está em `docs/restore-net.sh` (fonte) e instalado em
+`~/.local/bin/restore-net`. Ele:
+
+1. reconecta o WARP (`warp-cli --accept-tos connect`);
+2. espera o evento de rede recriar a regra `5205` via dispatcher;
+3. garante o `tailscaled` ativo (sem reiniciar);
+4. reaplica o dispatcher de rota e o DNS;
+5. força um `magicsock restun` (re-sonda sem reiniciar o daemon);
+6. imprime o estado final (WARP, regra, DNS).
+
+Validado: o núcleo (`warp-cli --accept-tos connect`) sozinho restaura regra,
+DNS e conectividade.
 
 ---
 
@@ -376,6 +412,10 @@ getent hosts poco-x6-pro-5g
 
 # Arquivo atualmente usado pelo sistema
 grep -vE '^#|^$' /etc/resolv.conf
+
+# Restaurar tudo em um comando (sem reiniciar o Tailscale)
+restore-net
+sudo restore-net
 ```
 
 ---
