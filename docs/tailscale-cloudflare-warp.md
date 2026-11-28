@@ -491,7 +491,11 @@ Ressalvas:
 - se o `netcheck` ainda mostrar `UDP: false`, excluir também os STUN públicos
   usados como fallback (`stun.l.google.com`, `stun1..4.l.google.com`);
 - rollback: remover a entrada em **Manage** ou usar **Restore default
-  entries**.
+  entries**;
+- a exclusão por domínio é *lazy*: o cliente só insere o IP na tabela depois
+  de resolver o nome. No boot, até o `tailscaled` resolver os nós do DERP map
+  (`derp11f/11e/11g.tailscale.com` para `sao`), o `netcheck` continua
+  `UDP: false`.
 
 Com isso o STUN sai pela interface física, o `tailscaled` anuncia o endpoint
 real do ISP (`179.42.88.235`) e o hole punching volta a ser possível. O
@@ -499,9 +503,12 @@ tráfego do tailnet já está coberto por `100.64.0.0/10`; o que falta é apenas
 descoberta. A mudança é de política, no painel, não local.
 
 **c) Se a rede do IFTO também fizer NAT simétrico:** o DERP pode ser o único
-caminho. Nesse caso `sao` já é o relay mais próximo; para tirar o tráfego do
-relay público, a alternativa é um **peer relay** na mesma LAN do pc2
-(`10.113.90.0/24`).
+caminho. Medido depois da exclusão acima: `UDP: true`, `IPv4: yes,
+179.42.88.235`, mas `MappingVariesByDestIP: true` — ou seja, o NAT da própria
+rede do IFTO também é simétrico. Tirar o WARP do caminho resolve a descoberta,
+mas não basta para este par. Nesse caso `sao` já é o relay mais próximo; para
+tirar o tráfego do relay público, a alternativa é um **peer relay** na mesma
+LAN do pc2 (`10.113.90.0/24`).
 
 ### 6.7 Comando de restauração
 
@@ -601,6 +608,11 @@ grep -vE '^#|^$' /etc/resolv.conf
 restore-net
 sudo restore-net
 ```
+
+`Onboarding: true` no `settings list` **não** indica perfil: é apenas o toggle
+que exibe as telas de privacidade no primeiro uso (padrão `true`). O perfil
+aplicado é o `Profile ID`; para conferir, comparar com o *Profile details* do
+perfil no painel.
 
 ---
 
