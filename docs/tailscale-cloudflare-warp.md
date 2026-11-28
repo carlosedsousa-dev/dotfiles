@@ -249,6 +249,41 @@ getent hosts poco-x6-pro-5g
 O WARP encaminha `*.tail49460f.ts.net` ao `100.100.100.100`, e os nomes do
 tailnet são resolvidos pelo MagicDNS.
 
+### 4.5 Split Tunnels × Local Domain Fallback
+
+São camadas diferentes e se complementam — uma decide **para onde o pacote
+vai**, a outra decide **quem responde o DNS**:
+
+| | Split Tunnels | Local Domain Fallback |
+| :--- | :--- | :--- |
+| Camada | IP / roteamento | DNS |
+| Decide | se o destino passa pelo túnel WARP ou sai direto | qual servidor DNS responde o nome |
+| Entrada | IP, CIDR ou domínio (resolvido para IP) | sufixo de domínio + servidores DNS |
+| Efeito no tráfego | desvia do Gateway (sem log/filtro de rede) | nenhum: o tráfego segue a rota normal |
+| Efeito no DNS | nenhum: a consulta continua indo ao Gateway | desvia das políticas de DNS do Gateway |
+| Uso típico | VPN concorrente, LAN, Tailscale, M365 | zonas internas (AD), MagicDNS |
+
+No caso deste host:
+
+- `tail49460f.ts.net -> 100.100.100.100` é **fallback**: o WARP não conhece o
+  tailnet e devolveria `NXDOMAIN`; o fallback manda a consulta ao MagicDNS. O
+  tráfego resultante (`100.x`) já sai direto por causa do `100.64.0.0/10` no
+  split tunnel.
+- `ifto.local -> 10.11.0.64, 10.13.0.1` é **fallback**: nomes internos que só
+  os DNS do IFTO resolvem. O tráfego para `10.x` já sai direto por causa do
+  `10.0.0.0/8` no split tunnel.
+- `*.tailscale.com` no split tunnel seria **roteamento**: faria STUN/DERP
+  saírem pela interface física. O DNS desses nomes é público e pode continuar
+  no Gateway.
+
+Regra prática: se o problema é **nome que não resolve**, é fallback; se é
+**pacote tomando o caminho errado** (ou precisando escapar do túnel), é split
+tunnel. Os dois podem ser necessários ao mesmo tempo, como neste host.
+
+Cuidado: o split tunnel por domínio depende de o cliente WARP resolver o nome
+para aprender o IP. Se uma política de DNS do Gateway bloquear o domínio, a
+exclusão de rota não se aplica.
+
 ---
 
 ## 5. Validação do novo dispositivo
