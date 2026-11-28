@@ -30,3 +30,6 @@ alias szsh='source ~/.zshrc'
 
 # Substitudo do ls moderno
 alias ls="eza"
+
+# Terminal Kitty
+alias ssh="kitty +kitten ssh"   
