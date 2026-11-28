@@ -419,6 +419,45 @@ Trust, em *Settings → WARP Client → Split Tunnels* (modo **Exclude**):
 *.tailscale.com        # DERP + STUN (portas 3478 e 443)
 ```
 
+Passo a passo no painel:
+
+1. <https://one.dash.cloudflare.com> → selecionar a conta/team.
+2. **Zero Trust → Team & Resources → Devices → Device profiles → General
+   profiles**.
+3. Localizar o perfil aplicado ao `opensuse-maker-pc2` → **Configure**.
+4. Em **Split Tunnels**, confirmar o modo **Exclude IPs and domains** e
+   selecionar **Manage**.
+5. Adicionar destino do tipo **Domain**, valor `*.tailscale.com` → **Save
+   destination** → salvar o perfil.
+
+O `*.` cobre os subdomínios (`derp9.tailscale.com`, `controlplane.tailscale.com`,
+etc.), mas não o apex `tailscale.com` — que não é usado pelo STUN. A política
+leva até ~10 min para chegar ao cliente; forçar com
+`sudo warp-cli --accept-tos reconnect` e, depois, `sudo tailscale debug restun`.
+
+Verificar no pc2:
+
+```sh
+ip route get 207.148.3.137 mark 0x80000   # agora deve sair por br0
+tailscale netcheck                        # UDP: true
+```
+
+E, de outro host: `tailscale ping <pc2>` deve mostrar `via 179.42.88.235:...`
+em vez de `via DERP(sao)`.
+
+Ressalvas:
+
+- o split tunnel por domínio funciona porque o cliente WARP resolve o nome e
+  insere o IP na tabela na hora (Linux ≥ 2026.8.1755.1; aqui é 2026.8.2110.0);
+- o tráfego excluído **não passa pelo Gateway** (sem log/filtro) — é uma troca
+  consciente, que pode precisar de aprovação da org;
+- a exclusão vale para todos os dispositivos do perfil. Para restringir ao
+  pc2, criar um *custom profile* com regra de match (e-mail, serial etc.);
+- se o `netcheck` ainda mostrar `UDP: false`, excluir também os STUN públicos
+  usados como fallback (`stun.l.google.com`, `stun1..4.l.google.com`);
+- rollback: remover a entrada em **Manage** ou usar **Restore default
+  entries**.
+
 Com isso o STUN sai pela interface física, o `tailscaled` anuncia o endpoint
 real do ISP (`179.42.88.235`) e o hole punching volta a ser possível. O
 tráfego do tailnet já está coberto por `100.64.0.0/10`; o que falta é apenas a
