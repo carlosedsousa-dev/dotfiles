@@ -66,3 +66,12 @@ Em sessões `niri`, o `xdg-desktop-portal` encaminha o `FileChooser` pro backend
 1. `~/.config/xdg-desktop-portal/niri-portals.conf` define `FileChooser=gtk` (backend GTK nativo), mantendo `default=gnome` para screencast/screenshot.
 2. `run_onchange_after_restart-portal.sh` reinicia o portal apenas quando o config muda (via checksum no template).
 3. `run_once_install.sh` instala `xdg-desktop-portal-gtk` (APT/DNF/Zypper) em máquinas novas.
+
+## 📚 Documentação (`docs/`)
+
+A pasta `docs/` é versionada no repositório mas ignorada no `chezmoi apply` (ver `.chezmoiignore`): serve como registro técnico, não como dotfile.
+
+| Arquivo | Conteúdo |
+| :--- | :--- |
+| `docs/tailscale-cloudflare-warp.md` | Convivência Tailscale + Cloudflare WARP no `opensuse-maker-pc2`: roteamento, DNS, UDP/DERP e por que a conexão cai em relay. |
+| `docs/restore-net.sh` | Script `restore-net`: reconecta o WARP e repara regra/DNS em um comando. |

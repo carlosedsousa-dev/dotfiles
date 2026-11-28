@@ -3,14 +3,14 @@
 > Registro da convivência entre o Tailscale e o cliente Cloudflare WARP
 > (Zero Trust) no host `opensuse-maker-pc2`.
 
-- **Atualizado:** 27/10/2026
+- **Atualizado:** 28/11/2026
 - **Host:** `opensuse-maker-pc2` (openSUSE, NetworkManager)
 - **Interface física:** `br0` (`10.113.90.100/24`, rede do IFTO)
 - **Interface Tailscale:** `tailscale0` (`100.112.103.80`)
 - **Interface WARP:** `CloudflareWARP` (`100.96.0.1`)
-- **Tailscale:** 1.104.1
-- **Cloudflare WARP:** `WarpWithDnsOverHttps`, Always On, split tunnel em
-  **Exclude mode**
+- **Tailscale:** 1.104.7 (nos dois lados)
+- **Cloudflare WARP:** 2026.8.2110.0, `WarpWithDnsOverHttps`, Always On,
+  split tunnel em **Exclude mode**
 
 ---
 
@@ -33,6 +33,11 @@ ifto.local        -> 10.11.0.64, 10.13.0.1
 
 Os demais domínios públicos continuam sendo resolvidos pelo Cloudflare
 Gateway/DoH.
+
+> **Limite conhecido:** essa configuração resolve DNS e roteamento, mas não a
+> descoberta de caminho direto. O STUN/DERP continua saindo pelo WARP, e o WARP
+> aplica NAT simétrico — por isso os peers remotos caem no relay DERP `sao`.
+> Detalhes e como reverter em §6.
 
 ---
 
@@ -270,32 +275,121 @@ conexão direta pela rede local naquele momento.
 
 ---
 
-## 6. UDP e DERP: o WARP bloqueia o UDP do Tailscale
+## 6. UDP, DERP e relay: por que a conexão cai no `sao`
 
 ### 6.1 Sintoma
 
-Com o WARP conectado, o `netcheck` informa:
+Com o WARP conectado, o `netcheck` do pc2 informa:
 
 ```text
 UDP: false
 IPv4: no addr found
-Nearest DERP: unknown
+Nearest DERP: unknown (no response to latency probes)
 ```
 
-Com isso, o Tailscale tende a usar o relay DERP (TCP) em vez de conexão
-direta, o que aumenta a latência.
+E, vistos de outro host do tailnet (`opensuse-x543mar`), os peers ficam em
+relay mesmo com o link saudável:
 
-### 6.2 Causa raiz comprovada
+```text
+$ tailscale status
+100.112.103.80  opensuse-maker-pc2  ...  active; relay "sao", tx 107250092 rx 2786893604
 
-O teste decisivo foi desconectar **apenas o WARP**, deixando o Tailscale
-intocado:
+$ tailscale ping --verbose 100.112.103.80
+pong from opensuse-maker-pc2 (100.112.103.80) via DERP(sao) in 83ms
+...
+direct connection not established
+```
+
+No `status --json` o peer aparece com `"Relay": "sao"` e `"CurAddr": ""`. O
+teste inverso (pc2 → x543mar) devolve o mesmo `via DERP(sao)` e o mesmo
+`direct connection not established`: **nenhum dos dois lados fecha caminho
+direto**, então ambos caem no DERP de São Paulo. O ping pelo relay fica em
+~83 ms, contra ~55 ms de RTT até o próprio DERP.
+
+### 6.2 Mecanismo: o WARP exclui o tailnet, mas não o STUN
+
+O split tunnel do WARP (Exclude mode) contém `100.64.0.0/10`, então o tráfego
+para os peers do tailnet sai pela interface física:
+
+```text
+$ ip route get 100.82.53.95 mark 0x80000
+100.82.53.95 via 10.113.90.1 dev br0 src 10.113.90.100 mark 0x80000
+```
+
+Já as sondagens de STUN e o próprio DERP vão para IPs públicos, que **não**
+estão excluídos e continuam passando pelo túnel:
+
+```text
+$ ip route get 207.148.3.137 mark 0x80000      # derp9.tailscale.com
+207.148.3.137 dev CloudflareWARP table 65743 src 100.96.0.1 mark 0x80000
+```
+
+Resultado: o `tailscaled` descobre o endpoint público do pc2 **através do
+WARP**, nunca pelo ISP real. Todos os endpoints `(stun)` anunciados pelo nó são
+IPs da Cloudflare:
+
+```text
+104.28.163.207:9981 (stun)    104.28.163.207:41641 (stun4localport)
+104.28.163.207:11182 (stun)   [2a09:bac5:72c:274b::3ea:4d]:28579 (stun)
+```
+
+O IP real do ISP (`179.42.88.235`) só aparece quando o WARP está desconectado
+(§6.5). Excluir `100.64.0.0/10` do túnel, portanto, **não basta**: resolve o
+tráfego do tailnet, mas não a descoberta do endpoint.
+
+### 6.3 Prova: o WARP aplica NAT simétrico
+
+Teste com um único socket UDP, enviando Binding Request para destinos
+diferentes no pc2:
+
+```text
+stun.l.google.com:19302   -> 104.28.163.207:11374
+stun.cloudflare.com:3478  -> 104.28.163.207:9695
+stun.nextcloud.com:443    -> 104.28.251.33:17604
+```
+
+Duas conclusões:
+
+1. **NAT simétrico** — a mesma porta local é mapeada para portas externas
+   diferentes conforme o destino (`MappingVariesByDestIP = true`). É o pior
+   cenário para hole punching: o endpoint que um peer aprende não serve para
+   outro destino.
+2. **Saída compartilhada e variável** — o IP público pertence à Cloudflare
+   (`104.28.163.207`, `104.28.152.56`, `104.28.251.33`, ...) e é compartilhado
+   entre vários clientes WARP. Esse IP **não aceita conexões de entrada**.
+
+Some-se a isso o `nftables` do WARP: pacotes que não saem pelo túnel são
+descartados, inclusive forçando a interface ou o IP físico:
+
+```text
+bind 10.113.90.100 + STUN -> PermissionError (EPERM)
+```
+
+Ou seja, não há como o `tailscaled` "escapar" do WARP para descobrir o caminho
+real. O histórico do journal confirma que isso não é recente: desde 26/10/2026
+**todos** os endpoints STUN do pc2 são IPs `104.28.x` da Cloudflare.
+
+### 6.4 Consequência prática
+
+- DNS MagicDNS: funcionando;
+- control plane: funcionando;
+- DERP por TCP/443: funcionando (é por isso que a rede funciona);
+- **caminho direto: impossível com o WARP conectado** (NAT simétrico + IP
+  compartilhado da Cloudflare);
+- peers remotos: sempre em relay DERP, com a latência e a banda do relay;
+- peers na mesma LAN: podem conectar direto (o endpoint local `10.113.90.x`
+  é alcançável).
+
+### 6.5 Prova complementar: com o WARP fora, o caminho direto aparece
+
+Desconectando **apenas o WARP**, sem tocar no Tailscale:
 
 ```bash
 sudo warp-cli disconnect
 sudo tailscale netcheck        # sem reiniciar o tailscaled
 ```
 
-Resultado com o WARP fora:
+Resultado:
 
 ```text
 UDP: true
@@ -304,30 +398,38 @@ IPv6: yes, [2801:80:2a00:2090::3007]:32949
 Nearest DERP: São Paulo
 ```
 
-Ou seja: **o WARP é o que derruba o UDP do Tailscale.** Com o WARP desconectado
-o UDP e o STUN funcionam normalmente.
+O IP real do ISP aparece e o `netcheck` volta a passar. É a confirmação de que
+a causa é o WARP, não a rede do IFTO nem o `tailscaled`.
 
-O mecanismo: o tráfego do `tailscaled` é marcado com `fwmark 0x80000` e a regra
-`5205` o envia para a tabela `65743` (interface `CloudflareWARP`). O túnel e o
-firewall do WARP não encaminham adequadamente o UDP de descoberta/STUN do
-Tailscale, bloqueando a descoberta de caminhos diretos.
+### 6.6 Como resolver
 
-### 6.3 Consequência prática
+**a) Se o WARP não for obrigatório:** desconectar resolve na hora.
 
-- DNS MagicDNS: funcionando;
-- control plane: funcionando;
-- DERP por TCP: funcionando;
-- **UDP público/direto: bloqueado pelo WARP** (só volta com o WARP fora);
-- peers remotos: caem em relay DERP e ficam mais lentos;
-- peers na mesma LAN: podem conectar diretamente.
+```bash
+sudo warp-cli disconnect
+```
 
-Isso é uma troca inerente à política `WarpWithDnsOverHttps` da org. Não há
-como ter UDP direto do Tailscale *e* todo o tráfego passando pelo túnel WARP ao
-mesmo tempo. Para liberar o UDP, seria preciso colocar os IPs de STUN/DERP do
-Tailscale no **Split Tunnels (Exclude)** do perfil do Zero Trust — mudança de
-política, não local.
+Como a política é `Always On`, o cliente pode reconectar sozinho; o
+`restore-net` (§6.7) devolve o estado anterior.
 
-### 6.4 Comando de restauração
+**b) Se o WARP for obrigatório (caso atual):** liberar a descoberta no Zero
+Trust, em *Settings → WARP Client → Split Tunnels* (modo **Exclude**):
+
+```text
+*.tailscale.com        # DERP + STUN (portas 3478 e 443)
+```
+
+Com isso o STUN sai pela interface física, o `tailscaled` anuncia o endpoint
+real do ISP (`179.42.88.235`) e o hole punching volta a ser possível. O
+tráfego do tailnet já está coberto por `100.64.0.0/10`; o que falta é apenas a
+descoberta. A mudança é de política, no painel, não local.
+
+**c) Se a rede do IFTO também fizer NAT simétrico:** o DERP pode ser o único
+caminho. Nesse caso `sao` já é o relay mais próximo; para tirar o tráfego do
+relay público, a alternativa é um **peer relay** na mesma LAN do pc2
+(`10.113.90.0/24`).
+
+### 6.7 Comando de restauração
 
 Se a rede parar de funcionar (WARP desconectado, regra sumida, DNS quebrado),
 um único comando restaura tudo **sem reiniciar nem desativar o Tailscale**:
@@ -396,9 +498,17 @@ getent hosts poco-x6-pro-5g
 tailscale status
 sudo tailscale netcheck
 
+# Por que o peer cai em relay (rodar em qualquer host do tailnet)
+tailscale ping --verbose <ip-do-peer>      # deve dizer "direct connection not established"
+tailscale status --json | grep -E '"Relay"|"CurAddr"' | head -4
+
 # Rota do tráfego marcado pelo tailscaled
 ip rule show | grep 5205
 ip route get 192.200.0.113 mark 0x80000
+
+# STUN/DERP sai pelo WARP? (tailnet vs público)
+ip route get 100.82.53.95 mark 0x80000     # deve sair por br0
+ip route get 207.148.3.137 mark 0x80000    # derp9: deve sair por CloudflareWARP
 
 # DNS do tailnet via WARP
 dig @127.0.2.2 opensuse-maker-pc2.tail49460f.ts.net
@@ -422,7 +532,8 @@ sudo restore-net
 
 ## 9. Alternativa
 
-Se o WARP não for obrigatório, desconectá-lo elimina a disputa de roteamento:
+Se o WARP não for obrigatório, desconectá-lo elimina a disputa de roteamento e
+devolve o caminho direto entre os peers:
 
 ```sh
 sudo warp-cli disconnect
@@ -431,4 +542,5 @@ sudo warp-cli disconnect
 Como a política atual usa `Always On: true`, o cliente pode reconectar
 automaticamente. Para manter WARP e Tailscale juntos, a combinação do
 dispatcher de rota com os dois Local Domain Fallbacks é a configuração
-recomendada neste host.
+recomendada neste host — mas ela resolve **DNS e roteamento**, não o relay:
+para sair do DERP é preciso excluir `*.tailscale.com` do túnel (§6.6b).
