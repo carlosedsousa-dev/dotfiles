@@ -378,6 +378,11 @@ tráfego do tailnet, mas não a descoberta do endpoint.
 > diferente para cada destino. Um NAT "cone" reutiliza a mesma porta externa
 > para qualquer destino; o simétrico não — então o endpoint que um servidor
 > STUN enxerga não serve para o peer.
+>
+> **Por que uma rede faz isso:** quase nunca é escolha explícita. É o padrão
+> de CGNAT (um IPv4 público compartilhado por muitos assinantes), de
+> firewalls stateful que mapeiam por fluxo e de quem precisa conservar
+> portas. O custo é quebrar P2P/VoIP/jogos — e a conexão direta do Tailscale.
 
 Teste com um único socket UDP, enviando Binding Request para destinos
 diferentes no pc2:
