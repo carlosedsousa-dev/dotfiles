@@ -374,6 +374,11 @@ tráfego do tailnet, mas não a descoberta do endpoint.
 
 ### 6.3 Prova: o WARP aplica NAT simétrico
 
+> **NAT simétrico, em uma frase:** o roteador escolhe uma porta externa
+> diferente para cada destino. Um NAT "cone" reutiliza a mesma porta externa
+> para qualquer destino; o simétrico não — então o endpoint que um servidor
+> STUN enxerga não serve para o peer.
+
 Teste com um único socket UDP, enviando Binding Request para destinos
 diferentes no pc2:
 
