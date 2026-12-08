@@ -1,11 +1,23 @@
 [tools]
 usage = "latest"
 uv = "latest"
-node = "24"
+node = "26"
 bun = "1.4"
 claude = { version = "latest", auto_update = "1h" }
-opencode = { version = "latest", allow_builds = ["@opencode/cli"], auto_update = "1h" }
+"npm:@opencode/cli" = { version = "latest", allow_builds = ["@opencode/cli"], auto_update = "1h" }
+java = "21"
+"android:sdk" = "36"
+"android:platform-tools" = "latest"
+"android:build-tools" = "36.0.0"
+"android:emulator" = "latest"
+"android:cmdline-tools" = "latest"
+"android:system-image" = "36"
+codex = "latest"
+
+[plugins]
+"vfox-backend:android" = "https://github.com/mnalmahmud/mise-android"
 
 [settings]
+experimental = true
 minimum_release_age = "0s"
 auto_update = true
