@@ -16,6 +16,10 @@ if [[ ! -f $_antidote_static || $_antidote_plugins_txt -nt $_antidote_static ]];
 fi
 source $_antidote_static
 
+if command -v atuin >/dev/null 2>&1; then
+    eval "$(atuin init zsh)"
+fi
+
 autoload -Uz compinit
 compinit_lazy() {
     unfunction compinit_lazy

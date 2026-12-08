@@ -3,6 +3,7 @@ usage = "latest"
 uv = "latest"
 node = {{ .mise.node | quote }}
 bun = {{ .mise.bun | quote }}
+atuin = "latest"
 {{- if .mise.claude }}
 claude = { version = "latest", auto_update = "1h" }
 {{- end }}
