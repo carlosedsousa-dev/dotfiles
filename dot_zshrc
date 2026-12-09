@@ -16,10 +16,6 @@ if [[ ! -f $_antidote_static || $_antidote_plugins_txt -nt $_antidote_static ]];
 fi
 source $_antidote_static
 
-if command -v atuin >/dev/null 2>&1; then
-    eval "$(atuin init zsh)"
-fi
-
 autoload -Uz compinit
 compinit_lazy() {
     unfunction compinit_lazy
@@ -60,6 +56,11 @@ export OPENAI_MODEL="qwen/qwen3.5-flash:free"
 export PATH="$HOME/.cache/.bun/bin:$HOME/.opencode/bin:$HOME/.local/share/mise/bin:$HOME/.local/bin:$PATH"
 export ZYPP_PCK_PRELOAD=1
 export ZYPP_SINGLE_RPMTRANS=1
+
+# Atuin precisa estar no PATH depois que o mise adiciona seus shims.
+if command -v atuin >/dev/null 2>&1; then
+    eval "$(atuin init zsh)"
+fi
 
 # Secrets (gerado pelo chezmoi a partir de ~/.config/chezmoi/chezmoi.toml)
 [[ -f ~/.config/env/secrets.env ]] && source ~/.config/env/secrets.env
