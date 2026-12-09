@@ -12,12 +12,12 @@ claude = { version = "latest", auto_update = "1h" }
 java = {{ .mise.java_version | quote }}
 {{- end }}
 {{- if .mise.android }}
-"android:sdk" = "36"
+"android:sdk" = "37"
 "android:platform-tools" = "latest"
-"android:build-tools" = "36.0.0"
+"android:build-tools" = "37.0.0"
 "android:emulator" = "latest"
 "android:cmdline-tools" = "latest"
-"android:system-image" = "36"
+"android:system-image" = "36.1"
 {{- end }}
 {{- if .mise.codex }}
 codex = "latest"
