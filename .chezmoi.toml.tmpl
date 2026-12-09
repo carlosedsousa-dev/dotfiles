@@ -6,9 +6,40 @@
 {{- $anthropicUrl := promptStringOnce . "anthropicUrl" "Anthropic base URL (vazio = https://api.anthropic.com)" -}}
 {{- $githubToken := promptStringOnce . "githubToken" "GitHub token" -}}
 
+{{- /* Variáveis do mise: pergunta uma vez e só o que faz sentido. */ -}}
+{{- $miseNode := promptStringOnce . "mise.node" "Versão do Node (mise)" "26" -}}
+{{- $miseBun := promptStringOnce . "mise.bun" "Versão do Bun (mise)" "1.4" -}}
+{{- $miseClaude := promptBoolOnce . "mise.claude" "Instalar Claude Code? (mise)" true -}}
+{{- $miseCodex := promptBoolOnce . "mise.codex" "Instalar Codex? (mise)" false -}}
+
+{{- $miseJava := promptBoolOnce . "mise.java" "Instalar Java? (mise)" false -}}
+{{- $miseJavaVersion := "21" -}}
+{{- if $miseJava -}}
+{{- $miseJavaVersion = promptStringOnce . "mise.java_version" "Versão do Java (mise)" "21" -}}
+{{- end -}}
+
+{{- $miseAndroid := promptBoolOnce . "mise.android" "Instalar Android SDK? (mise)" false -}}
+
+{{- $miseRust := promptBoolOnce . "mise.rust" "Instalar Rust? (mise)" false -}}
+{{- $miseRustChannel := "stable" -}}
+{{- if $miseRust -}}
+{{- $miseRustChannel = promptStringOnce . "mise.rust_channel" "Canal do Rust (mise)" "stable" -}}
+{{- end -}}
+
 [data]
     openaiKey = {{ $openaiKey | quote }}
     openaiUrl = {{ $openaiUrl | quote }}
     anthropicKey = {{ $anthropicKey | quote }}
     anthropicUrl = {{ $anthropicUrl | quote }}
     githubToken = {{ $githubToken | quote }}
+
+    [data.mise]
+        node = {{ $miseNode | quote }}
+        bun = {{ $miseBun | quote }}
+        claude = {{ $miseClaude }}
+        java = {{ $miseJava }}
+        java_version = {{ $miseJavaVersion | quote }}
+        android = {{ $miseAndroid }}
+        codex = {{ $miseCodex }}
+        rust = {{ $miseRust }}
+        rust_channel = {{ $miseRustChannel | quote }}
