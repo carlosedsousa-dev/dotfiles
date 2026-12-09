@@ -13,10 +13,10 @@ java = {{ .mise.java_version | quote }}
 {{- end }}
 {{- if .mise.android }}
 "android:sdk" = "36"
-"android:platform-tools" = "latest"
+"android:platform-tools" = "37.0.3"
 "android:build-tools" = "36.0.0"
-"android:emulator" = "latest"
-"android:cmdline-tools" = "latest"
+"android:emulator" = "37.3.10"
+"android:cmdline-tools" = "24.0"
 "android:system-image" = "36"
 {{- end }}
 {{- if .mise.codex }}
@@ -34,4 +34,5 @@ rust = {{ .mise.rust_channel | quote }}
 [settings]
 experimental = true
 minimum_release_age = "0s"
+minimum_release_age_excludes = ["android:*"]
 auto_update = true
