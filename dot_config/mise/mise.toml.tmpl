@@ -13,10 +13,10 @@ java = {{ .mise.java_version | quote }}
 {{- end }}
 {{- if .mise.android }}
 "android:sdk" = "36"
-"android:platform-tools" = "37.0.3"
+"android:platform-tools" = "latest"
 "android:build-tools" = "36.0.0"
-"android:emulator" = "37.3.10"
-"android:cmdline-tools" = "24.0"
+"android:emulator" = "latest"
+"android:cmdline-tools" = "latest"
 "android:system-image" = "36"
 {{- end }}
 {{- if .mise.codex }}
