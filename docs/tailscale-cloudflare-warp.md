@@ -3,9 +3,9 @@
 > Registro da convivência entre o Tailscale e o cliente Cloudflare WARP
 > (Zero Trust) no host `opensuse-maker-pc2`.
 
-- **Atualizado:** 28/11/2026
+- **Atualizado:** 18/12/2026
 - **Host:** `opensuse-maker-pc2` (openSUSE, NetworkManager)
-- **Interface física:** `br0` (`10.113.90.100/24`, rede do IFTO)
+- **Interface física:** `br0` (`10.113.110.100/24`, rede do IFTO — DHCP)
 - **Interface Tailscale:** `tailscale0` (`100.112.103.80`)
 - **Interface WARP:** `CloudflareWARP` (`100.96.0.1`)
 - **Tailscale:** 1.104.7 (nos dois lados)
@@ -640,3 +640,141 @@ automaticamente. Para manter WARP e Tailscale juntos, a combinação do
 dispatcher de rota com os dois Local Domain Fallbacks é a configuração
 recomendada neste host — mas ela resolve **DNS e roteamento**, não o relay:
 para sair do DERP é preciso excluir `*.tailscale.com` do túnel (§6.6b).
+
+---
+
+## 10. Quedas recorrentes do acesso à internet (loop de captive portal do WARP)
+
+**Resumo:** a internet não cai por causa do Tailscale nem do DNS em si. O
+túnel do WARP expira enquanto ocioso; ao tentar reconectar, o WARP roda a
+detecção de captive portal, que precisa de DNS — mas o DNS do sistema está
+encadeado no próprio proxy do WARP. Resultado: `CaptivePortalTimedOut` em
+loop (~3 min) e todo o DNS morre até o WARP conseguir reconectar (ou o host
+reiniciar).
+
+### 10.1 Sintoma
+
+- O acesso "morre" à noite, por volta das **23:00–23:30**, e em geral só volta
+  no início da manhã seguinte (às vezes só com reboot).
+- `syncthing` e o widget de clima (`dms`) registram:
+
+  ```text
+  lookup relays.syncthing.net on [fd7a:115c:a1e0::53]:53 ... i/o timeout
+  lookup api.open-meteo.com: i/o timeout
+  ```
+
+- O `tailscale status` continua `Running`, mas todo nome externo falha: o
+  `/etc/resolv.conf` aponta para `100.100.100.100`, e o Tailscale encaminha
+  os nomes fora do tailnet para `127.0.2.2:53` (proxy DNS do WARP), que está
+  sem túnel para fazer DoH.
+- `warp-taskbar` alterna `TunnelConnecting` → `TunnelUnableToConnect` a cada
+  ~3 min; `warp-cli --accept-tos status` mostra `Unable` / `Disconnected`.
+
+### 10.2 Recorrência (boot de 11–17/12)
+
+Janelas em que o túnel WARP ficou fora (transições do `warp-taskbar`):
+
+| Início | Retorno |
+|---|---|
+| 12/12 23:28 | 14/12 07:00 |
+| 14/12 23:16 | 15/12 09:06 |
+| 15/12 23:01 | 16/12 08:24 |
+| 16/12 23:16 | 17/12 07:00 |
+| 17/12 23:16 | só voltou com o reboot seguinte |
+
+Os intervalos de `i/o timeout` de DNS no journal batem com as janelas:
+12/12 23:28→06:56, 14/12 23:22→09:06, 15/12 23:01→08:24,
+16/12 23:15→07:00, 17/12 23:16→23:59 (quando o journal termina). O episódio
+de 17/12 de manhã também aparece em
+`/var/log/cloudflare-warp/cfwarp_service_log.txt.3` com o mesmo ciclo
+`Unable(CaptivePortalTimedOut)` → `Disconnected(Manual)` (10× entre 06:28 e
+07:00 local), antes de reconectar às 07:00.
+
+### 10.3 Mecanismo (dependência circular)
+
+1. `/etc/resolv.conf` → `100.100.100.100` (Tailscale MagicDNS).
+2. Para nomes que não são do tailnet, o Tailscale encaminha para o DNS "do
+   sistema", que ele detectou como `127.0.2.2` / `127.0.2.3` (proxy local do
+   WARP).
+3. O proxy do WARP resolve via **DoH dentro do túnel** (`Putting DoH
+   connection inside the tunnel`).
+4. O túnel expira por ociosidade:
+
+   ```text
+   2026-12-18T02:16:45Z WARN warp_connection::connection:
+     Connection task experienced error task_name="Tunnel in/out loop"
+     err=TunnelError(ExpireConnection)
+   ```
+
+   (02:16Z = 23:16 local). O WARP começa a reconectar.
+5. Na reconexão ele roda a detecção de captive portal (`cloudflareportal.com`,
+   `connectivitycheck.gstatic.com`, `www.msftconnecttest.com`, etc.). Essas
+   consultas usam o DNS do sistema → Tailscale → proxy do WARP → túnel morto:
+   `captive_portal: Captive portal detection timed out`.
+6. `WARP connection startup failed error=CaptivePortalConnectionAttemptTimeout`
+   → `Unable(CaptivePortalTimedOut)` → `Disconnected(Manual)`, repetindo a
+   cada ~3 min (era a política `Captive Portal: 180`).
+7. O `warp-cli dns default-fallbacks` listava `100.100.100.100` / `fd7a:...`
+   (o próprio Tailscale) como fallback do WARP — o segundo braço do ciclo.
+
+O gatilho inicial é externo (expiração do túnel enquanto ocioso/NAT), mas o
+que transforma uma queda curta em horas sem DNS é esse deadlock do WARP.
+
+### 10.4 Correção aplicada em 18/12/2026
+
+**No painel Cloudflare One / Zero Trust** (perfil aplicado a este dispositivo
+— `Profile ID 227abf23-ea89-4c4d-8a56-db54a65720eb`,
+"Onboarding Device profile: 13/10/2026"):
+
+```text
+Cloudflare One > Equipe e recursos > Dispositivos > Perfis de dispositivo
+  > Perfis gerais > "Onboarding Device profile: 13/10/2026"
+  > Editar configurações do perfil > Configurações
+  > Detecção do portal cativo: DESATIVAR
+  > Salvar perfil
+```
+
+Confirmado no cliente:
+
+```text
+$ sudo warp-cli --accept-tos settings list | grep -i captive
+(network policy)  Captive Portal: 0      # antes: 180
+```
+
+A visão geral do perfil também passou a mostrar "Detecção do portal cativo:
+Desativado".
+
+**No host:**
+
+```sh
+sudo warp-cli --accept-tos debug connectivity-check disable
+```
+
+Remove o probe `Outside-tunnel latency probe TCP connect failed
+endpoint=[2606:4700:102::3]:443 err=NetworkUnreachable` que aparecia a cada
+2 min (ruído IPv6; não era a causa do bloqueio).
+
+**Opcional (não há toggle no formulário do perfil):** o campo de política
+`disable_auto_fallback` segue `false`. Ele pode ser ligado via API
+(`disable_auto_fallback: true` no `PATCH` do device profile) para o WARP
+parar de usar o DNS do sistema como fallback. Não é necessário para o
+deadlock do captive portal, que já foi removido.
+
+**Recuperação rápida enquanto o WARP está em loop:** `restore-net` (§6.7) —
+`warp-cli --accept-tos connect` sai do estado `Unable` na hora.
+
+### 10.5 Verificação rápida
+
+```sh
+sudo warp-cli --accept-tos settings list | grep -iE 'Captive|Fallback'
+sudo warp-cli --accept-tos status
+tailscale dns status
+
+# registros do loop no log do WARP (timestamps em UTC):
+sudo grep -c CaptivePortalTimedOut \
+  /var/log/cloudflare-warp/cfwarp_service_log.txt*
+
+# quedas por noite (journal local, requer sudo):
+sudo journalctl -b -1 -o short-iso |
+  grep warp-taskbar | grep -oE 'Tunnel(Connected|Disconnected|UnableToConnect)' | uniq -c
+```

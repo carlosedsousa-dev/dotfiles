@@ -73,5 +73,5 @@ A pasta `docs/` é versionada no repositório mas ignorada no `chezmoi apply` (v
 
 | Arquivo | Conteúdo |
 | :--- | :--- |
-| `docs/tailscale-cloudflare-warp.md` | Convivência Tailscale + Cloudflare WARP no `opensuse-maker-pc2`: roteamento, DNS, UDP/DERP e por que a conexão cai em relay. |
+| `docs/tailscale-cloudflare-warp.md` | Convivência Tailscale + Cloudflare WARP no `opensuse-maker-pc2`: roteamento, DNS, UDP/DERP, relay e o loop noturno de captive portal do WARP que derruba o DNS (§10). |
 | `docs/restore-net.sh` | Script `restore-net`: reconecta o WARP e repara regra/DNS em um comando. |
