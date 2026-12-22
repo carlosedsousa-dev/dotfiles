@@ -10,8 +10,9 @@
 - **Interface Tailscale:** `tailscale0` (`100.112.103.80`)
 - **Interface WARP:** `CloudflareWARP` (`100.96.0.1`)
 - **Tailscale:** 1.106.7 neste host
-- **Cloudflare WARP:** 2026.8.2110.0, `WarpWithDnsOverHttps`, Always On,
-  split tunnel em **Exclude mode**
+- **Cloudflare WARP:** 2026.8.2110.0, `WarpWithDnsOverHttps` (tráfego + DNS
+  pelo túnel, modo default/exclude), protocolo **MASQUE** (HTTP/3 com fallback
+  HTTP/2), Always On, split tunnel em **Exclude mode**
 
 ---
 
@@ -898,3 +899,43 @@ tentando reparar sozinho:
 - **Observação:** o ruído IPv6 `Outside-tunnel latency probe ... NetworkUnreachable`
   a cada 2 min continua aparecendo no log do WARP apesar de
   `Connectivity Checks Disabled: true`; é inofensivo e não afeta o watchdog.
+
+### 11.3 Mudança para MASQUE + `WarpWithDnsOverHttps` (21/12 22:19)
+
+O perfil do dispositivo foi alterado em 21/12 22:19 para:
+
+```text
+(network policy) Mode: WarpWithDnsOverHttps   # antes: DnsOverHttps
+(network policy) WARP tunnel protocol: MASQUE # HTTP/3 com fallback HTTP/2
+(derived)        Always On: true
+(network policy) Exclude mode (split tunnel)
+```
+
+Confirmado no host logo após a mudança:
+
+```text
+WARP log: Starting Warp Connection operation_mode=WarpWithDnsOverHttps ...
+          tunnel_mode=Exclude-only Tunnel
+WARP log: Connected to 162.159.197.2:443 ... GRU (protocol="masque")
+
+$ ip route get 1.1.1.1
+1.1.1.1 dev CloudflareWARP table 65743 src 100.96.0.1
+
+$ curl https://www.cloudflare.com/cdn-cgi/trace
+ip=104.28.219.31
+colo=GRU
+warp=on
+
+$ getent hosts google.com        # OK
+$ getent hosts opensuse-maker-pc2 # 100.112.103.80 (MagicDNS OK)
+$ ip rule show | grep 5205       # presente
+```
+
+Com o túnel ativo, o upstream DNS do Tailscale voltou para
+`127.0.2.2 127.0.2.3` (proxy DNS do WARP), o que é o estado normal enquanto o
+WARP está `Connected` e o DNS funciona. O watchdog segue compatível: no
+`check`, `127.0.2.x` é apenas sinalizado como atenção; ele só repara quando o
+DNS público falha ou o WARP sai de `Connected`. Se o túnel MASQUE expirar, o
+watchdog força `10.113.110.2`, reconecta o WARP e revalida
+`WARP=Connected`/`DNS=OK`/`tailnet=OK` — o mesmo mecanismo já testado com
+`warp-cli disconnect`. A regra `5205` continua necessária e presente.
