@@ -3,7 +3,7 @@
 > Registro da convivência entre o Tailscale e o cliente Cloudflare WARP
 > (Zero Trust) no host `opensuse-maker-pc2`.
 
-- **Atualizado:** 21/12/2026
+- **Atualizado:** 22/12/2026
 - **Host:** `opensuse-maker-pc2` (openSUSE, NetworkManager)
 - **Interface física:** `br0` (`10.113.110.100/24`, rede do IFTO — DHCP; bridge sobre `em1`)
 - **Wi-Fi:** não há adaptador Wi-Fi neste host (apenas Ethernet `em1`) — as "quedas de Wi-Fi" são perda de internet/DNS na rede cabeada
@@ -842,31 +842,44 @@ tentando reparar sozinho:
   - `docs/net-watchdog/tailscale-warp-watchdog.service` (unit instalada em `/etc/systemd/system/`);
   - `docs/restore-net.sh` → instalado em `~/.local/bin/restore-net`;
   - `run_onchange_after_install-net-watchdog.sh.tmpl` instala/atualiza os scripts, a cópia root e a unit quando algum deles muda.
-- **O que ele detecta:**
+- **Detecção (desde 22/12):**
   - `getent hosts google.com` falhando (DNS do sistema quebrado) com a LAN ainda respondendo — se a LAN toda cair, ele apenas registra "rede externa indisponível" e **não** mexe no WARP;
+  - **tráfego público real (HTTPS/HTTP)** via `curl` (`google.com/generate_204`, `cloudflare.com/cdn-cgi/trace`, `captive.apple.com`): DNS responder não basta, porque no modo `WarpWithDnsOverHttps` o WARP mantém o firewall fail-closed (`table inet cloudflare-warp`, output policy `drop`) mesmo em `Unable`/`Disconnected`;
   - `tailscale debug localapi /localapi/v0/dns-osconfig` com nameserver
     `127.0.2.2`/`127.0.2.3` (upstream no proxy do WARP);
   - `warp-cli --accept-tos --json status` diferente de `Connected`
     (`Unable`, `Connecting`, etc.);
+  - presença da tabela nftables `inet cloudflare-warp` (firewall fail-closed);
   - `tailscaled` inativo, MagicDNS (nomes do tailnet) sem resolver, e regra de
     rota `5205` ausente.
-  - Um `warp-cli disconnect` manual com DNS saudável pelo DNS da LAN é
+  - Um `warp-cli disconnect` manual com DNS e internet direta funcionando é
     respeitado (não reconecta à força).
 - **O que ele faz para reparar** (`heal_incident`):
   1. inicia o `tailscaled` se estiver inativo;
   2. **quebra o deadlock**: regrava `/etc/resolv.conf` com o DNS direto da LAN
      (`10.113.110.2`, via `nmcli`), forçando o `tailscaled` a detectar a
-     mudança e trocar o upstream de `127.0.2.2/2.3` para `10.113.110.2` — é o
+     mudança e trocar o upstream de `127.0.2.2/2/3` para `10.113.110.2` — é o
      mesmo mecanismo que o NetworkManager fez sozinho em 21/12 14:19/18:30,
      sem reiniciar o `tailscaled`;
-  3. reconecta o WARP (`warp-cli --accept-tos connect`, espera até 45 s); se
-     não conectar, desconecta, reinicia o `warp-svc` e tenta de novo;
+  3. reconecta/repara o WARP (`warp-cli connect`, espera até 45 s; se não
+     conectar, desconecta, reinicia o `warp-svc` e tenta de novo); também força
+     reconexão se o WARP estiver `Connected` mas o teste HTTPS público falhar
+     (túnel zumbi);
   4. se o WARP reescrever `/etc/resolv.conf` para `127.0.2.2/2.3` ao reconectar,
      reaplica o DNS da LAN de novo;
   5. garante a regra `5205`, `tailscale set --accept-dns=true` e, se o tailnet
      ainda não resolver, `tailscale debug restun`;
-  6. valida WARP + DNS + tailnet e registra `RECUPERADO` ou `FALHOU` no journal;
-     em falha, tenta de novo com cooldown progressivo (60 s → 120 s → … → 300 s).
+  6. **se o WARP não reconectar**, executa `warp-cli disconnect` para derrubar o
+     firewall fail-closed (a tabela `inet cloudflare-warp` é removida; testado:
+     o HTTPS direto volta a funcionar), marca o estado de **fallback direto**
+     em `/run/tailscale-warp-watchdog.warp-fallback` e tenta reconectar o WARP
+     a cada `WATCHDOG_WARP_RETRY_INTERVAL` (padrão 600 s). Se a internet direta
+     também falhar, classifica como indisponibilidade externa (`external`) e
+     apenas aguarda a rede voltar (ex.: bloqueio/queda do IFTO), sem martelar o
+     WARP;
+  7. valida DNS + HTTPS público + tailnet e registra `RECUPERADO` ou `FALHOU`
+     no journal; em falha, tenta de novo com cooldown progressivo (60 s → 120 s
+     → … → 300 s).
 - **Uso:**
   ```bash
   sudo tailscale-warp-watchdog check      # diagnóstico completo; exit 0/1/2
@@ -895,7 +908,8 @@ tentando reparar sozinho:
   fallback, e/ou obter um perfil sem a detecção de captive portal.
 - **Ajustes:** variáveis em `/etc/default/tailscale-warp-watchdog`, por exemplo
   `WATCHDOG_INTERVAL=15`, `WATCHDOG_BAD_THRESHOLD=2`,
-  `WATCHDOG_RETRY_COOLDOWN=60`, `WATCHDOG_WARP_CONNECT_WAIT=45`.
+  `WATCHDOG_RETRY_COOLDOWN=60`, `WATCHDOG_WARP_CONNECT_WAIT=45`,
+  `WATCHDOG_WARP_RETRY_INTERVAL=600`.
 - **Observação:** o ruído IPv6 `Outside-tunnel latency probe ... NetworkUnreachable`
   a cada 2 min continua aparecendo no log do WARP apesar de
   `Connectivity Checks Disabled: true`; é inofensivo e não afeta o watchdog.
@@ -934,8 +948,71 @@ $ ip rule show | grep 5205       # presente
 Com o túnel ativo, o upstream DNS do Tailscale voltou para
 `127.0.2.2 127.0.2.3` (proxy DNS do WARP), o que é o estado normal enquanto o
 WARP está `Connected` e o DNS funciona. O watchdog segue compatível: no
-`check`, `127.0.2.x` é apenas sinalizado como atenção; ele só repara quando o
-DNS público falha ou o WARP sai de `Connected`. Se o túnel MASQUE expirar, o
-watchdog força `10.113.110.2`, reconecta o WARP e revalida
-`WARP=Connected`/`DNS=OK`/`tailnet=OK` — o mesmo mecanismo já testado com
-`warp-cli disconnect`. A regra `5205` continua necessária e presente.
+`check`, `127.0.2.x` é apenas sinalizado como atenção; ele repara quando o DNS
+público falha, quando o teste HTTPS público falha ou quando o WARP sai de
+`Connected` (detalhes em §11.4). Se o túnel MASQUE expirar, o watchdog força
+`10.113.110.2`, reconecta o WARP e revalida `WARP=Connected`/`DNS=OK`/`tailnet=OK`
+— o mesmo mecanismo já testado com `warp-cli disconnect`. A regra `5205`
+continua necessária e presente.
+
+### 11.4 Queda de 22/12 23:15 → 07:00: firewall fail-closed + saída externa
+
+**O que aconteceu (timeline):**
+
+- **23:15:05** — o túnel MASQUE caiu com `WARP log: quiche: ... idle timeout
+  expired` → `Tunnel in/out loop err=TunnelError(HappyEyeballs(...))`; o WARP
+  tentou reconectar a `162.159.197.2:443` e todos os checks (UDP/TCP, MASQUE e
+  H2) deram timeout (`HappyEyeballs(AllChecksTimedOut)`), estado
+  `Unable(HappyEyeballsFailed)`.
+- **23:15:11 → 23:15:39** — o watchdog detectou (DNS falhou com upstream em
+  `127.0.2.2/2.3`), forçou o Tailscale para `10.113.110.2`, garantiu a regra
+  5205 e tentou reconectar o WARP (inclusive restart do `warp-svc`). **O DNS
+  ficou funcionando a noite inteira**: não houve nenhum `i/o timeout` no
+  journal (diferente das quedas antigas).
+- **23:17 → 23:21** — o WARP continuou em `Unable`; todas as tentativas
+  (`warp-cli connect`, restart do `warp-svc`) falharam com
+  `HappyEyeballsFailed`.
+- **23:22:04** — o watchdog antigo viu `WARP=Disconnected`, DNS OK e upstream
+  `10.113.110.2`, classificou como "normalizado" e parou de tentar. **Erro do
+  watchdog antigo:** em `WarpWithDnsOverHttps`, o WARP mantém a tabela nftables
+  `inet cloudflare-warp` com **output policy `drop` (fail-closed)**, permitindo
+  apenas IPs da API/anycast/speedtest/edge e faixas privadas. Com o túnel fora,
+  o DNS privado funcionava mas **todo tráfego público era descartado**:
+  - `syncthing`: `dial tcp <ip-publico>:443: connect: connection timed out`
+    a noite toda (relay só voltou 07:00:33);
+  - `tailscaled`: DERP `sao` TCP 443 em timeout/NETUNREACH; `UDP is blocked`;
+  - `chronyd`: `Source ... offline` às 23:15:10, sem sincronizar durante a noite;
+  - `warp-svc`: API `api.cloudflareclient.com` e edge `162.159.197.2:443` em
+    timeout (requests ficaram 331–452 s retentando).
+- **07:00:01–07:00:33** — a saída externa voltou **simultaneamente** para
+  serviços independentes: requests da API do WARP completaram, o connectivity
+  check do WARP deu `ChecksSuccessful` e o WARP reconectou (`162.159.197.2:443`,
+  GRU, MASQUE) às 07:00:03, fontes do chrony ficaram online 07:00:04, syncthing
+  entrou em relay 07:00:33, Tailscale recuperou DERP. Isso caracteriza uma
+  **indisponibilidade/bloqueio externo do caminho público** (provavelmente
+  IFTO/upstream) entre ~23:15 e ~07:00, não o deadlock de DNS antigo — e o
+  firewall fail-closed do WARP transformou isso em bloqueio total local.
+
+**Verificação controlada (22/12 07:30):** `warp-cli disconnect` manual em
+`WarpWithDnsOverHttps` remove a tabela `inet cloudflare-warp` e o HTTPS direto
+funciona (`google=204`), e `warp-cli connect` reconecta em < 1 s quando a rede
+externa está disponível.
+
+**Correções feitas no watchdog (§11.2):**
+
+1. passou a testar **tráfego público real** (`curl` HTTPS/HTTP), não só DNS;
+2. detecta a tabela nftables fail-closed e nunca considera `Disconnected`
+   saudável se o HTTPS público falhar;
+3. se o WARP não reconectar, chama `warp-cli disconnect` (remove o firewall
+   fail-closed), ativa o **fallback direto** em
+   `/run/tailscale-warp-watchdog.warp-fallback` e tenta o WARP de volta a cada
+   600 s (`WATCHDOG_WARP_RETRY_INTERVAL`);
+4. se nem a internet direta funcionar, classifica como `external` e aguarda a
+   rede externa voltar sem insistir no WARP; quando voltar, reavalia o retry do
+   WARP.
+
+**Limite:** se a rede do IFTO/upstream bloquear a saída pública no horário
+noturno, nenhum script local consegue furar esse bloqueio — o watchdog agora
+apenas evita que o firewall do WARP piore a situação, libera o tráfego direto
+quando possível e restaura o WARP automaticamente assim que a saída externa
+retorna.

@@ -16,6 +16,7 @@
 #   WATCHDOG_BAD_THRESHOLD=2        falhas consecutivas antes de agir
 #   WATCHDOG_RETRY_COOLDOWN=60      espera inicial entre reparos que falharam (s)
 #   WATCHDOG_WARP_CONNECT_WAIT=45   espera máxima por WARP Connected (s)
+#   WATCHDOG_WARP_RETRY_INTERVAL=600 espera entre novas tentativas de WARP em fallback direto (s)
 #   WATCHDOG_IFACE=br0              interface da LAN (auto se vazio)
 #   WATCHDOG_LAN_DNS=10.113.110.2   DNS direto da LAN (auto via nmcli se vazio)
 set -u
@@ -28,6 +29,8 @@ INTERVAL="${WATCHDOG_INTERVAL:-15}"
 BAD_THRESHOLD="${WATCHDOG_BAD_THRESHOLD:-2}"
 RETRY_COOLDOWN="${WATCHDOG_RETRY_COOLDOWN:-60}"
 WARP_CONNECT_WAIT="${WATCHDOG_WARP_CONNECT_WAIT:-45}"
+WARP_RETRY_INTERVAL="${WATCHDOG_WARP_RETRY_INTERVAL:-600}"
+FALLBACK_STATE=/run/tailscale-warp-watchdog.warp-fallback
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -101,6 +104,39 @@ warp_reason() {
     have warp-cli || return 0
     timeout 5 warp-cli --accept-tos --json status 2>/dev/null |
         sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
+}
+
+# Testa tráfego público real (HTTP/HTTPS), não apenas DNS. Em WarpWithDnsOverHttps
+# o WARP mantém uma tabela nftables fail-closed mesmo em Unable/Disconnected,
+# então DNS responder não significa internet funcionando.
+internet_works() {
+    if have curl; then
+        timeout 6 curl -fsS -o /dev/null --connect-timeout 2 --max-time 4 \
+            https://www.google.com/generate_204 >/dev/null 2>&1 && return 0
+        timeout 6 curl -fsS -o /dev/null --connect-timeout 2 --max-time 4 \
+            https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1 && return 0
+        timeout 6 curl -fsS -o /dev/null --connect-timeout 2 --max-time 4 \
+            http://captive.apple.com/hotspot-detect.html >/dev/null 2>&1 && return 0
+        return 1
+    fi
+    timeout 4 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' >/dev/null 2>&1 && return 0
+    timeout 4 bash -c 'exec 3<>/dev/tcp/8.8.8.8/443' >/dev/null 2>&1 && return 0
+    return 1
+}
+
+warp_firewall_active() {
+    have nft && nft list table inet cloudflare-warp >/dev/null 2>&1
+}
+
+fallback_mark() { date +%s > "$FALLBACK_STATE" 2>/dev/null || true; }
+fallback_clear() { rm -f "$FALLBACK_STATE" 2>/dev/null || true; }
+fallback_active() { [ -f "$FALLBACK_STATE" ]; }
+fallback_age() {
+    local ts now
+    ts=$(cat "$FALLBACK_STATE" 2>/dev/null || echo 0)
+    case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+    now=$(date +%s)
+    printf '%s' "$((now - ts))"
 }
 
 ts_service_active() { systemctl is-active --quiet tailscaled 2>/dev/null; }
@@ -194,7 +230,14 @@ start_warp_connect() {
 }
 
 heal_warp() {
-    log "WARP fora do ar (status=$(warp_status)${D_WARP_REASON:+ reason=$D_WARP_REASON}); tentando reconectar"
+    local ws
+    ws=$(warp_status)
+    log "reparando WARP (status=$ws${D_WARP_REASON:+ reason=$D_WARP_REASON})"
+    if [ "$ws" = "Connected" ]; then
+        log "WARP conectado mas sem internet; forçando reconexão do túnel"
+        timeout 10 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+        sleep 1
+    fi
     if have systemctl && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
         systemctl start warp-svc >/dev/null 2>&1 || true
         sleep 2
@@ -217,7 +260,7 @@ heal_warp() {
         log "WARP reconectado após restart do warp-svc"
         return 0
     fi
-    log "ERRO: WARP continua sem conectar (status=$(warp_status))"
+    log "ERRO: WARP continua sem conectar (status=$(warp_status)${D_WARP_REASON:+ reason=$(warp_reason)})"
     return 1
 }
 
@@ -240,6 +283,12 @@ diagnose() {
     { [ "$D_LAN_DNS_OK" = 1 ] || [ "$D_GW_OK" = 1 ]; } && D_LAN_REACHABLE=1
     D_SYS_DNS_OK=0
     system_dns_works && D_SYS_DNS_OK=1
+    D_INTERNET_OK=0
+    internet_works && D_INTERNET_OK=1
+    D_FIREWALL=0
+    warp_firewall_active && D_FIREWALL=1
+    D_FALLBACK=0
+    fallback_active && D_FALLBACK=1
     D_TAILNET_DNS_OK=0
     tailnet_dns_works && D_TAILNET_DNS_OK=1
     D_ISSUE=""
@@ -259,6 +308,23 @@ diagnose() {
                 D_REASON="DNS do sistema falha; LAN acessível mas DNS direto ($D_LAN_DNS) não responde"
             fi
         fi
+    elif [ "$D_INTERNET_OK" = 0 ]; then
+        if [ "$D_LAN_REACHABLE" = 0 ]; then
+            D_ISSUE="rede"
+            D_REASON="DNS público OK, mas LAN/gateway não responde e não há tráfego público"
+        elif [ "$D_WARP_STATUS" = "Connected" ]; then
+            D_ISSUE="internet"
+            D_REASON="WARP=Connected e DNS OK, mas HTTPS/HTTP público falha; túnel zumbi ou saída externa bloqueada"
+        elif [ "$D_WARP_STATUS" = "Disconnected" ] && [ "$D_FIREWALL" = 0 ] && [ "$D_UPSTREAM_WARP" = 0 ]; then
+            D_ISSUE="external"
+            D_REASON="DNS/LAN OK, sem saída pública direta (WARP desconectado, firewall do WARP ausente); provável bloqueio/queda externa (IFTO/upstream)"
+        elif [ "$D_FIREWALL" = 1 ]; then
+            D_ISSUE="internet"
+            D_REASON="DNS OK mas tráfego público bloqueado (firewall fail-closed do WARP ativo; status=$D_WARP_STATUS${D_WARP_REASON:+, reason=$D_WARP_REASON})"
+        else
+            D_ISSUE="internet"
+            D_REASON="DNS OK mas sem tráfego público (WARP status=$D_WARP_STATUS${D_WARP_REASON:+, reason=$D_WARP_REASON}; firewall=$D_FIREWALL)"
+        fi
     elif [ "$D_TAILNET_DNS_OK" = 0 ] && [ "$D_TS_ACTIVE" = 1 ] && [ "$D_TS_STATE" = "Running" ]; then
         D_ISSUE="tailnet-dns"
         D_REASON="DNS público OK, mas nomes do tailnet não resolvem (MagicDNS)"
@@ -271,9 +337,11 @@ diagnose() {
 
     if [ -z "$D_ISSUE" ] && [ "$D_LAN_REACHABLE" = 1 ] && have warp-cli &&
         [ -n "$D_WARP_STATUS" ] && [ "$D_WARP_STATUS" != "Connected" ]; then
-        # WARP desconectado manualmente com DNS saudável pelo DNS da LAN não é
-        # incidente; não lutar contra um `warp-cli disconnect` intencional.
-        if [ "$D_WARP_STATUS" = "Disconnected" ] && [ "$D_UPSTREAM_WARP" = 0 ] && [ "$D_SYS_DNS_OK" = 1 ]; then
+        # WARP desconectado manualmente só é "saudável" se a internet direta
+        # está funcionando; em WarpWithDnsOverHttps o firewall pode estar
+        # fail-closed mesmo com status Disconnected.
+        if [ "$D_WARP_STATUS" = "Disconnected" ] && [ "$D_UPSTREAM_WARP" = 0 ] &&
+            [ "$D_SYS_DNS_OK" = 1 ] && [ "$D_INTERNET_OK" = 1 ]; then
             :
         else
             D_ISSUE="warp"
@@ -298,8 +366,17 @@ print_diag() {
     fi
     printf '%-18s: %s\n' "DNS LAN ($D_LAN_DNS)" "$([ "$D_LAN_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
     printf '%-18s: %s\n' "DNS público" "$([ "$D_SYS_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
+    printf '%-18s: %s\n' "internet (HTTPS)" "$([ "$D_INTERNET_OK" = 1 ] && echo OK || echo FALHOU)"
     printf '%-18s: %s\n' "DNS tailnet" "$([ "$D_TAILNET_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
     printf '%-18s: %s\n' "gateway" "$([ "$D_GW_OK" = 1 ] && echo OK || echo FALHOU)"
+    if [ "$D_FIREWALL" = 1 ]; then
+        printf '%-18s: %s\n' "firewall WARP" "ATIVO (fail-closed: bloqueia tráfego fora do túnel)"
+    else
+        printf '%-18s: %s\n' "firewall WARP" "ausente"
+    fi
+    if [ "$D_FALLBACK" = 1 ]; then
+        printf '%-18s: %s\n' "fallback direto" "ativo há $(fallback_age)s (WARP desconectado; nova tentativa em ${WARP_RETRY_INTERVAL}s)"
+    fi
     if [ -z "$D_ISSUE" ]; then
         printf '%-18s: SAUDÁVEL\n' "diagnóstico"
     else
@@ -334,9 +411,14 @@ heal_incident() {
         sleep 1
     fi
 
-    # 2) Reconecta o WARP se necessário.
-    if [ "$(warp_status)" != "Connected" ] && have warp-cli; then
-        heal_warp || true
+    # 2) Reconecta/repara o WARP se não estiver conectado ou se não houver
+    # tráfego público (túnel zumbi ou firewall fail-closed bloqueando).
+    if have warp-cli; then
+        if [ "$(warp_status)" != "Connected" ]; then
+            heal_warp || true
+        elif ! internet_works; then
+            heal_warp || true
+        fi
     fi
 
     # 3) Após reconectar, o WARP pode reescrever /etc/resolv.conf para
@@ -353,17 +435,41 @@ heal_incident() {
     fi
     sleep 1
 
-    # 5) Verificação final.
-    local final_warp=FAIL final_dns=FAIL final_tailnet=FAIL final_up
-    [ "$(warp_status)" = "Connected" ] && final_warp=OK
+    # 5) Se o WARP não conectou, derruba o firewall fail-closed com
+    # `warp-cli disconnect` (remove a tabela nft inet cloudflare-warp) para o
+    # tráfego direto voltar a passar assim que a rede externa permitir.
+    local final_warp=FAIL
+    if have warp-cli; then
+        if [ "$(warp_status)" = "Connected" ]; then
+            final_warp=OK
+        else
+            timeout 10 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+            sleep 1
+            fallback_mark
+            if warp_firewall_active; then
+                log "atenção: tabela nft cloudflare-warp ainda ativa após disconnect"
+            fi
+            if internet_works; then
+                final_warp="Fallback"
+                log "WARP inacessível; modo direto ativado (WARP desconectado, firewall fail-closed removido, internet OK); nova tentativa de WARP em ${WARP_RETRY_INTERVAL}s"
+            else
+                final_warp="Offline"
+                log "WARP inacessível e internet direta também falha (provável bloqueio/queda externa IFTO/upstream); WARP mantido desconectado para liberar o firewall; nova tentativa em ${WARP_RETRY_INTERVAL}s"
+            fi
+        fi
+    fi
+
+    # 6) Verificação final.
+    local final_dns=FAIL final_internet=FAIL final_tailnet=FAIL final_up
     system_dns_works && final_dns=OK
+    internet_works && final_internet=OK
     tailnet_dns_works && final_tailnet=OK
     final_up=$(ts_nameservers)
-    if [ "$final_dns" = OK ] && [ "$final_warp" = OK ] && [ "$final_tailnet" = OK ]; then
-        log "RECUPERADO: WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?}"
+    if [ "$final_dns" = OK ] && [ "$final_internet" = OK ]; then
+        log "RECUPERADO: internet=$final_internet WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?}"
         return 0
     else
-        log "FALHOU reparo: WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?}"
+        log "FALHOU reparo: internet=$final_internet WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?} (provável indisponibilidade externa/IFTO ou Cloudflare)"
         return 1
     fi
 }
@@ -372,7 +478,7 @@ cmd_check() {
     diagnose
     print_diag
     [ -z "$D_ISSUE" ] && return 0
-    [ "$D_ISSUE" = "rede" ] && return 2
+    case "$D_ISSUE" in rede|external) return 2 ;; esac
     return 1
 }
 
@@ -383,10 +489,12 @@ cmd_fix() {
         log "nada a fazer: sistema saudável"
         return 0
     fi
-    if [ "$D_ISSUE" = "rede" ]; then
-        log "não vou reparar: LAN/rede externa indisponível"
-        return 2
-    fi
+    case "$D_ISSUE" in
+        rede|external)
+            log "não vou reparar: LAN/rede externa indisponível"
+            return 2
+            ;;
+    esac
     need_root || { log "fix requer root (use: sudo tailscale-warp-watchdog fix)"; return 1; }
     heal_incident "$D_REASON"
 }
@@ -421,8 +529,50 @@ run_daemon() {
         diagnose
 
         if [ -z "$D_ISSUE" ]; then
+            # Fallback direto: WARP inacessível e foram desconectados para
+            # remover o firewall fail-closed. Internet direta OK; tenta voltar
+            # o WARP a cada WARP_RETRY_INTERVAL segundos.
+            if [ "$D_FALLBACK" = 1 ] && [ "$D_WARP_STATUS" = "Disconnected" ]; then
+                if [ "$was_issue" = 1 ]; then
+                    log "normalizado em modo direto: WARP=Disconnected internet=$D_INTERNET_OK upstream=${D_TS_NS:-?}"
+                fi
+                if [ "$bad" -gt 0 ] && [ "$was_issue" = 0 ]; then
+                    log "suspeita desapareceu sem reparo (transitório)"
+                fi
+                bad=0
+                was_issue=0
+                last_heal=0
+                cooldown=0
+                external_logged=0
+                local age ri
+                age=$(fallback_age)
+                if [ "$age" -ge "$WARP_RETRY_INTERVAL" ] && have warp-cli; then
+                    log "fallback direto ativo há ${age}s; tentando reconectar o WARP"
+                    timeout 10 warp-cli --accept-tos connect >/dev/null 2>&1 || true
+                    for ri in $(seq 1 25); do
+                        [ "$(warp_status)" = "Connected" ] && break
+                        sleep 1
+                    done
+                    if [ "$(warp_status)" = "Connected" ]; then
+                        fallback_clear
+                        log "WARP reconectado; fallback direto encerrado"
+                    else
+                        timeout 10 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+                        fallback_mark
+                        log "WARP ainda não reconecta; mantendo modo direto (firewall fail-closed removido); nova tentativa em ${WARP_RETRY_INTERVAL}s"
+                    fi
+                fi
+                sleep "$INTERVAL"
+                continue
+            fi
+
+            if [ "$D_FALLBACK" = 1 ] && [ "$D_WARP_STATUS" = "Connected" ]; then
+                fallback_clear
+                log "WARP reconectado; estado de fallback direto removido"
+            fi
+
             if [ "$was_issue" = 1 ]; then
-                log "normalizado: WARP=$D_WARP_STATUS DNS=$D_SYS_DNS_OK upstream=${D_TS_NS:-?}"
+                log "normalizado: WARP=$D_WARP_STATUS DNS=$D_SYS_DNS_OK internet=$D_INTERNET_OK upstream=${D_TS_NS:-?}"
             fi
             if [ "$bad" -gt 0 ] && [ "$was_issue" = 0 ]; then
                 log "suspeita desapareceu sem reparo (transitório)"
@@ -436,16 +586,18 @@ run_daemon() {
             continue
         fi
 
-        if [ "$D_ISSUE" = "rede" ]; then
-            if [ "$external_logged" = 0 ]; then
-                log "rede externa/LAN indisponível: $D_REASON (aguardando; não vou mexer no WARP)"
-                external_logged=1
-            fi
-            was_issue=0
-            bad=0
-            sleep "$INTERVAL"
-            continue
-        fi
+        case "$D_ISSUE" in
+            rede|external)
+                if [ "$external_logged" = 0 ]; then
+                    log "rede externa/LAN indisponível: $D_REASON (aguardando; não vou insistir no WARP)"
+                    external_logged=1
+                fi
+                was_issue=0
+                bad=0
+                sleep "$INTERVAL"
+                continue
+                ;;
+        esac
         external_logged=0
 
         bad=$((bad + 1))
