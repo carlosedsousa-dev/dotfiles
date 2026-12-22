@@ -3,12 +3,13 @@
 > Registro da convivência entre o Tailscale e o cliente Cloudflare WARP
 > (Zero Trust) no host `opensuse-maker-pc2`.
 
-- **Atualizado:** 18/12/2026
+- **Atualizado:** 21/12/2026
 - **Host:** `opensuse-maker-pc2` (openSUSE, NetworkManager)
-- **Interface física:** `br0` (`10.113.110.100/24`, rede do IFTO — DHCP)
+- **Interface física:** `br0` (`10.113.110.100/24`, rede do IFTO — DHCP; bridge sobre `em1`)
+- **Wi-Fi:** não há adaptador Wi-Fi neste host (apenas Ethernet `em1`) — as "quedas de Wi-Fi" são perda de internet/DNS na rede cabeada
 - **Interface Tailscale:** `tailscale0` (`100.112.103.80`)
 - **Interface WARP:** `CloudflareWARP` (`100.96.0.1`)
-- **Tailscale:** 1.104.7 (nos dois lados)
+- **Tailscale:** 1.106.7 neste host
 - **Cloudflare WARP:** 2026.8.2110.0, `WarpWithDnsOverHttps`, Always On,
   split tunnel em **Exclude mode**
 
@@ -526,22 +527,26 @@ Se a rede parar de funcionar (WARP desconectado, regra sumida, DNS quebrado),
 um único comando restaura tudo **sem reiniciar nem desativar o Tailscale**:
 
 ```bash
-restore-net          # rápido, sem senha: reconecta o WARP e repara a regra
-sudo restore-net     # completo: ainda força re-sonda e reafirma o DNS
+sudo restore-net   # completo: cura DNS/deadlock, reconecta WARP, repara regra e Tailscale
+restore-net        # rápido, sem senha: apenas tenta reconectar o WARP
 ```
 
-O script está em `docs/restore-net.sh` (fonte) e instalado em
-`~/.local/bin/restore-net`. Ele:
+O script é gerenciado pelo chezmoi em `docs/restore-net.sh` (instalado em
+`~/.local/bin/restore-net` pelo `run_onchange_after_install-net-watchdog.sh.tmpl`).
+Com root ele delega ao watchdog
+(`/usr/local/libexec/tailscale-warp-watchdog repair`, §11), que:
 
-1. reconecta o WARP (`warp-cli --accept-tos connect`);
-2. espera o evento de rede recriar a regra `5205` via dispatcher;
-3. garante o `tailscaled` ativo (sem reiniciar);
-4. reaplica o dispatcher de rota e o DNS;
-5. força um `magicsock restun` (re-sonda sem reiniciar o daemon);
-6. imprime o estado final (WARP, regra, DNS).
+1. quebra o deadlock de DNS forçando o `tailscaled` a usar o DNS da LAN
+   (`10.113.110.2`) em vez do proxy do WARP (`127.0.2.2`/`127.0.2.3`);
+2. reconecta o WARP (`warp-cli --accept-tos connect`), com restart do
+   `warp-svc` como escalonamento;
+3. garante o `tailscaled` ativo e a regra de rota `5205` via dispatcher;
+4. reafirma `tailscale set --accept-dns=true` e re-sonda (`debug restun`) se o
+   MagicDNS continuar falhando;
+5. imprime o estado final (WARP, regra, DNS upstream, DNS tailnet e público).
 
-Validado: o núcleo (`warp-cli --accept-tos connect`) sozinho restaura regra,
-DNS e conectividade.
+Sem root, `restore-net` só tenta o `warp-cli connect` (pode não resolver se o
+DNS estiver em deadlock; use `sudo restore-net`).
 
 ---
 
@@ -720,7 +725,7 @@ de 17/12 de manhã também aparece em
 O gatilho inicial é externo (expiração do túnel enquanto ocioso/NAT), mas o
 que transforma uma queda curta em horas sem DNS é esse deadlock do WARP.
 
-### 10.4 Correção aplicada em 18/12/2026
+### 10.4 Correção aplicada em 18/12/2026 (insuficiente)
 
 **No painel Cloudflare One / Zero Trust** (perfil aplicado a este dispositivo
 — `Profile ID 227abf23-ea89-4c4d-8a56-db54a65720eb`,
@@ -754,14 +759,19 @@ Remove o probe `Outside-tunnel latency probe TCP connect failed
 endpoint=[2606:4700:102::3]:443 err=NetworkUnreachable` que aparecia a cada
 2 min (ruído IPv6; não era a causa do bloqueio).
 
-**Opcional (não há toggle no formulário do perfil):** o campo de política
-`disable_auto_fallback` segue `false`. Ele pode ser ligado via API
-(`disable_auto_fallback: true` no `PATCH` do device profile) para o WARP
-parar de usar o DNS do sistema como fallback. Não é necessário para o
-deadlock do captive portal, que já foi removido.
+**Resultado real:** a queda noturna **voltou em 18/12 às 23:16**, poucas horas
+depois do registro desta correção; veja §11. Desativar o captive portal não
+quebrou o ciclo porque a detecção de portal cativo/connectivity continua sendo
+executada em tentativas de reconexão (logs de 19/12 mostram
+`CaptivePortalDetectionFailed(BadNetwork)`), e o deadlock de DNS permanece.
+O campo `disable_auto_fallback` segue `false` e `warp-cli dns
+default-fallbacks` continua listando `100.100.100.100`/`fd7a:115c:a1e0::53`
+(o próprio Tailscale) — o segundo braço do ciclo. Recomenda-se ligá-lo via API
+(`disable_auto_fallback: true` no `PATCH` do device profile, não há toggle no
+formulário), mas o watchdog local já neutraliza o problema.
 
-**Recuperação rápida enquanto o WARP está em loop:** `restore-net` (§6.7) —
-`warp-cli --accept-tos connect` sai do estado `Unable` na hora.
+**Recuperação rápida:** `sudo restore-net` (§6.7) — com o watchdog (§11) o
+reparo também ocorre sozinho a cada 15 s.
 
 ### 10.5 Verificação rápida
 
@@ -777,4 +787,114 @@ sudo grep -c CaptivePortalTimedOut \
 # quedas por noite (journal local, requer sudo):
 sudo journalctl -b -1 -o short-iso |
   grep warp-taskbar | grep -oE 'Tunnel(Connected|Disconnected|UnableToConnect)' | uniq -c
+
+# watchdog automático (§11):
+tailscale-warp-watchdog check
+sudo journalctl -u tailscale-warp-watchdog -n 50 --no-pager
 ```
+
+---
+
+## 11. Recorrência após a correção e watchdog automático (21/12/2026)
+
+### 11.1 O que os logs mostraram depois do §10.4
+
+A correção de 18/12 **não eliminou o problema**:
+
+| Quando | Evidência |
+|---|---|
+| 18/12 23:16:57 → 19/12 10:24 | Mesmo ciclo: `TunnelDisconnected` → `TunnelUnableToConnect` a cada ~15 s; **989** entradas `i/o timeout` de DNS entre 18/12 23:33 e 19/12 10:24. Só terminou com o desligamento do PC. |
+| 19/12 10:28 → 10:38 | Após o boot, o WARP ficou em `TunnelUnableToConnect`; só destravou com `Disconnected(Manual)` (desconexão manual), depois de o DNS já estar funcionando sem o túnel. |
+| 19/12 14:02 → 16:00 | Logs do WARP ainda mostram `captive_portal` rodando e falhando (`CaptivePortalDetectionFailed(BadNetwork)`) apesar de `Captive Portal: 0`. |
+| 21/12 (boot atual) | WARP conectou 08:38 (`Connected`, `NetworkHealthy`), mas o `/etc/resolv.conf` oscilou entre o proxy do WARP e o DNS da LAN: `tailscaled` logou `resolve.conf was trampled` às 08:34, 09:18, 14:19 e 18:30. Só depois de o NetworkManager reescrever `nameserver 10.113.110.2` (DHCP6 14:19 / DHCP4 18:30) o upstream do Tailscale saiu de `127.0.2.2/127.0.2.3` e virou `10.113.110.2`. |
+
+Diagnóstico do mecanismo (confirmado no log do `tailscaled`):
+
+- Em 18/12 o resolver do Tailscale foi configurado com
+  `Routes:{.:[127.0.2.2 127.0.2.3]}`, isto é, **encaminhando DNS público para o
+  proxy local do WARP**; quando o túnel WARP expira, esse proxy fica sem
+  acesso ao DoH e todo o DNS morre.
+- O `tailscaled` relê `/etc/resolv.conf` quando outro programa o sobrescreve
+  (`trample`); dependendo da ordem (WARP gravando `127.0.2.2/2.3` versus
+  NetworkManager gravando `10.113.110.2`) o upstream fica ruim ou bom. É uma
+  corrida que se resolveu ao acaso em 21/12.
+- O outro braço continua: `Disable Auto Fallback: false`, log
+  `Using auto fallback: true` e `warp-cli dns default-fallbacks` ainda devolve
+  `100.100.100.100` / `fd7a:115c:a1e0::53` (Tailscale). O WARP continua usando
+  DNS do sistema (que é o Tailscale) como fallback.
+- `Captive Portal: 0` não desligou os testes de conectividade na reconexão; a
+  detecção ainda depende de DNS para saber se há portal cativo antes de o
+  túnel existir.
+
+Conclusão: o gatilho é externo (expiração do túnel WARP à noite), mas o que
+transforma uma queda curta em horas sem internet é a **dependência circular de
+DNS + a disputa pelo `/etc/resolv.conf`**.
+
+### 11.2 Correção local definitiva: `tailscale-warp-watchdog`
+
+Foi criado um watchdog que roda como serviço systemd de sistema
+(`tailscale-warp-watchdog.service`, `Restart=always`), monitorando a cada 15 s e
+tentando reparar sozinho:
+
+- **Arquivos no chezmoi:**
+  - `docs/net-watchdog/tailscale-warp-watchdog` → instalado em `~/.local/bin/tailscale-warp-watchdog` e em `/usr/local/libexec/tailscale-warp-watchdog`;
+  - `docs/net-watchdog/tailscale-warp-watchdog.service` (unit instalada em `/etc/systemd/system/`);
+  - `docs/restore-net.sh` → instalado em `~/.local/bin/restore-net`;
+  - `run_onchange_after_install-net-watchdog.sh.tmpl` instala/atualiza os scripts, a cópia root e a unit quando algum deles muda.
+- **O que ele detecta:**
+  - `getent hosts google.com` falhando (DNS do sistema quebrado) com a LAN ainda respondendo — se a LAN toda cair, ele apenas registra "rede externa indisponível" e **não** mexe no WARP;
+  - `tailscale debug localapi /localapi/v0/dns-osconfig` com nameserver
+    `127.0.2.2`/`127.0.2.3` (upstream no proxy do WARP);
+  - `warp-cli --accept-tos --json status` diferente de `Connected`
+    (`Unable`, `Connecting`, etc.);
+  - `tailscaled` inativo, MagicDNS (nomes do tailnet) sem resolver, e regra de
+    rota `5205` ausente.
+  - Um `warp-cli disconnect` manual com DNS saudável pelo DNS da LAN é
+    respeitado (não reconecta à força).
+- **O que ele faz para reparar** (`heal_incident`):
+  1. inicia o `tailscaled` se estiver inativo;
+  2. **quebra o deadlock**: regrava `/etc/resolv.conf` com o DNS direto da LAN
+     (`10.113.110.2`, via `nmcli`), forçando o `tailscaled` a detectar a
+     mudança e trocar o upstream de `127.0.2.2/2.3` para `10.113.110.2` — é o
+     mesmo mecanismo que o NetworkManager fez sozinho em 21/12 14:19/18:30,
+     sem reiniciar o `tailscaled`;
+  3. reconecta o WARP (`warp-cli --accept-tos connect`, espera até 45 s); se
+     não conectar, desconecta, reinicia o `warp-svc` e tenta de novo;
+  4. se o WARP reescrever `/etc/resolv.conf` para `127.0.2.2/2.3` ao reconectar,
+     reaplica o DNS da LAN de novo;
+  5. garante a regra `5205`, `tailscale set --accept-dns=true` e, se o tailnet
+     ainda não resolver, `tailscale debug restun`;
+  6. valida WARP + DNS + tailnet e registra `RECUPERADO` ou `FALHOU` no journal;
+     em falha, tenta de novo com cooldown progressivo (60 s → 120 s → … → 300 s).
+- **Uso:**
+  ```bash
+  sudo tailscale-warp-watchdog check      # diagnóstico completo; exit 0/1/2
+  tailscale-warp-watchdog check           # sem root: campo upstream aparece como desconhecido
+  sudo tailscale-warp-watchdog fix        # repara somente se houver incidente
+  sudo tailscale-warp-watchdog repair     # força um ciclo completo (usado pelo restore-net)
+  sudo tailscale-warp-watchdog heal-dns   # só força o upstream para o DNS da LAN
+  systemctl status tailscale-warp-watchdog
+  journalctl -u tailscale-warp-watchdog -f
+  ```
+- **Trade-off conhecido:** ao reparar, o upstream DNS do Tailscale passa a ser o
+  DNS da LAN (`10.113.110.2`) em vez do proxy DoH do WARP, então o DNS público
+  deixa de passar pelo Gateway/filtro do Cloudflare enquanto esse estado
+  persistir. É o mesmo estado funcional que o host já estava usando desde 21/12
+  18:30, porém agora aplicado sob demanda. O WARP eventualmente reage a uma
+  troca do `/etc/resolv.conf` e reaplica o proxy (`dns_enforcer` →
+  `dns_recovery`); quando isso ocorre durante o reparo, o watchdog reaplica o
+  DNS da LAN enquanto o incidente estiver ativo. Se o WARP voltar a vencer a
+  disputa depois, o próximo deadlock é detectado e reparado do mesmo jeito (não
+  fica mais horas fora). Teste controlado em 21/12 22:07 (`warp-cli disconnect`):
+  DNS caiu, o watchdog detectou em ~40 s, forçou `10.113.110.2`, reconectou o
+  WARP e terminou com `WARP=Connected`, `DNS=OK`, `upstream=10.113.110.2`.
+  Se a organização exigir o filtro DNS do Gateway de forma permanente, a
+  alternativa é ligar `disable_auto_fallback: true` no perfil Zero Trust (via
+  API, pois não há toggle no formulário) para o WARP não usar o Tailscale como
+  fallback, e/ou obter um perfil sem a detecção de captive portal.
+- **Ajustes:** variáveis em `/etc/default/tailscale-warp-watchdog`, por exemplo
+  `WATCHDOG_INTERVAL=15`, `WATCHDOG_BAD_THRESHOLD=2`,
+  `WATCHDOG_RETRY_COOLDOWN=60`, `WATCHDOG_WARP_CONNECT_WAIT=45`.
+- **Observação:** o ruído IPv6 `Outside-tunnel latency probe ... NetworkUnreachable`
+  a cada 2 min continua aparecendo no log do WARP apesar de
+  `Connectivity Checks Disabled: true`; é inofensivo e não afeta o watchdog.

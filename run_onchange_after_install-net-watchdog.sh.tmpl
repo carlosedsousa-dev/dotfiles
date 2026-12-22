@@ -1,0 +1,38 @@
+#!/bin/sh
+# checksum: {{ sha256sum (include "docs/restore-net.sh") }} {{ sha256sum (include "docs/net-watchdog/tailscale-warp-watchdog") }} {{ sha256sum (include "docs/net-watchdog/tailscale-warp-watchdog.service") }}
+# Instala/atualiza os scripts de rede do usuário e o watchdog como serviço
+# systemd de sistema (root/). Roda apenas quando algum deles muda
+# (run_onchange_after_).
+set -eu
+
+SRC="$(chezmoi source-path 2>/dev/null || printf '%s' "$HOME/.local/share/chezmoi")"
+RESTORE_SRC="$SRC/docs/restore-net.sh"
+WATCHDOG_SRC="$SRC/docs/net-watchdog/tailscale-warp-watchdog"
+UNIT_SRC="$SRC/docs/net-watchdog/tailscale-warp-watchdog.service"
+
+# Cópias do usuário (CLI manual).
+mkdir -p "$HOME/.local/bin"
+install -m 0755 "$RESTORE_SRC" "$HOME/.local/bin/restore-net"
+install -m 0755 "$WATCHDOG_SRC" "$HOME/.local/bin/tailscale-warp-watchdog"
+echo "net-watchdog: scripts instalados em ~/.local/bin."
+
+if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+    echo "net-watchdog: systemd não está em uso neste ambiente; serviço não instalado."
+    exit 0
+fi
+
+if [ "$(id -u)" -eq 0 ]; then
+    SUDO=""
+elif command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+else
+    echo "net-watchdog: sem root e sem sudo; instalação do serviço ignorada." >&2
+    exit 0
+fi
+
+$SUDO install -D -m 0755 "$WATCHDOG_SRC" /usr/local/libexec/tailscale-warp-watchdog
+$SUDO install -D -m 0644 "$UNIT_SRC" /etc/systemd/system/tailscale-warp-watchdog.service
+$SUDO systemctl daemon-reload
+$SUDO systemctl enable tailscale-warp-watchdog.service >/dev/null 2>&1 || true
+$SUDO systemctl restart tailscale-warp-watchdog.service
+echo "net-watchdog: serviço tailscale-warp-watchdog instalado/atualizado e ativo."

@@ -1,0 +1,15 @@
+[Unit]
+Description=Watchdog Tailscale + Cloudflare WARP (deadlock de DNS)
+Documentation=file:///home/carlos/.local/share/chezmoi/docs/tailscale-cloudflare-warp.md
+After=network-online.target NetworkManager.service warp-svc.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/tailscale-warp-watchdog
+ExecStart=/usr/local/libexec/tailscale-warp-watchdog daemon
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

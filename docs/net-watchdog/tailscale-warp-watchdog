@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+# tailscale-warp-watchdog — detecta e repara automaticamente o deadlock de DNS
+# entre o Tailscale e o Cloudflare WARP neste host.
+#
+# Contexto: docs/tailscale-cloudflare-warp.md (§10 e §11).
+#
+# Modos:
+#   daemon    loop de monitoramento (usado pelo systemd)
+#   check     mostra o diagnóstico; exit 0=saudável, 1=incidente, 2=sem rede externa
+#   fix       repara somente se o diagnóstico indicar incidente (requer root)
+#   repair    força um ciclo completo de reparo (requer root; usado pelo restore-net)
+#   heal-dns  força o Tailscale a reler o DNS da LAN (requer root)
+#
+# Ajustes via ambiente ou /etc/default/tailscale-warp-watchdog:
+#   WATCHDOG_INTERVAL=15            intervalo do loop (s)
+#   WATCHDOG_BAD_THRESHOLD=2        falhas consecutivas antes de agir
+#   WATCHDOG_RETRY_COOLDOWN=60      espera inicial entre reparos que falharam (s)
+#   WATCHDOG_WARP_CONNECT_WAIT=45   espera máxima por WARP Connected (s)
+#   WATCHDOG_IFACE=br0              interface da LAN (auto se vazio)
+#   WATCHDOG_LAN_DNS=10.113.110.2   DNS direto da LAN (auto via nmcli se vazio)
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+LC_ALL=C
+
+INTERVAL="${WATCHDOG_INTERVAL:-15}"
+BAD_THRESHOLD="${WATCHDOG_BAD_THRESHOLD:-2}"
+RETRY_COOLDOWN="${WATCHDOG_RETRY_COOLDOWN:-60}"
+WARP_CONNECT_WAIT="${WATCHDOG_WARP_CONNECT_WAIT:-45}"
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+need_root() { [ "$(id -u)" -eq 0 ]; }
+
+iface() {
+    if [ -n "${WATCHDOG_IFACE:-}" ]; then
+        printf '%s' "$WATCHDOG_IFACE"
+        return
+    fi
+    local i
+    i=$(ip route show default 2>/dev/null | awk '{for (n = 1; n <= NF; n++) if ($n == "dev") { print $(n + 1); exit }}')
+    [ -n "$i" ] || i=br0
+    printf '%s' "$i"
+}
+
+detect_lan_dns() {
+    if [ -n "${WATCHDOG_LAN_DNS:-}" ]; then
+        printf '%s' "$WATCHDOG_LAN_DNS"
+        return
+    fi
+    local d
+    if have nmcli; then
+        d=$(nmcli -g IP4.DNS device show "$(iface)" 2>/dev/null | tr ',' '\n' | tr -d ' ' |
+            grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+    fi
+    [ -n "$d" ] || d=10.113.110.2
+    printf '%s' "$d"
+}
+
+default_gateway() { ip route show default 2>/dev/null | awk '{print $3; exit}'; }
+
+gateway_ping() {
+    local gw
+    gw=$(default_gateway)
+    [ -n "$gw" ] || return 1
+    timeout 4 ping -c1 -W1 "$gw" >/dev/null 2>&1
+}
+
+dig_works() {
+    have dig || return 1
+    timeout 4 dig @"$1" +time=2 +tries=1 +short google.com A 2>/dev/null |
+        grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+}
+
+lan_dns_works() { dig_works "$(detect_lan_dns)"; }
+magic_dns_works() { dig_works 100.100.100.100; }
+system_dns_works() { timeout 4 getent hosts google.com >/dev/null 2>&1; }
+tailnet_dns_works() {
+    local host
+    host=$(hostname -s 2>/dev/null || hostname)
+    [ -n "$host" ] || return 1
+    timeout 4 getent hosts "$host" >/dev/null 2>&1
+}
+
+warp_status() {
+    if ! have warp-cli; then
+        printf 'absent'
+        return
+    fi
+    local out
+    out=$(timeout 5 warp-cli --accept-tos --json status 2>/dev/null)
+    out=$(printf '%s\n' "$out" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    if [ -z "$out" ]; then
+        out=$(timeout 5 warp-cli --accept-tos status 2>/dev/null | sed -n 's/^Status update:[[:space:]]*//p' | head -n1)
+    fi
+    printf '%s' "${out:-unknown}"
+}
+
+warp_reason() {
+    have warp-cli || return 0
+    timeout 5 warp-cli --accept-tos --json status 2>/dev/null |
+        sed -n 's/.*"reason"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
+}
+
+ts_service_active() { systemctl is-active --quiet tailscaled 2>/dev/null; }
+
+ts_backend_state() {
+    timeout 5 tailscale status --json 2>/dev/null |
+        sed -n 's/.*"BackendState"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
+}
+
+# Nameservers que o tailscaled usa para nomes fora do tailnet.
+# 127.0.2.2/127.0.2.3 = proxy DNS local do WARP (só funciona com o túnel vivo).
+ts_nameservers() {
+    local ns
+    ns=$(timeout 5 tailscale debug localapi /localapi/v0/dns-osconfig 2>/dev/null |
+        sed -n '/^{/,$p' | sed -n 's/.*"Nameservers"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' |
+        tr -d '"' | tr ',' ' ' | tr -s ' ' | sed 's/^ //;s/ $//')
+    if [ -z "$ns" ]; then
+        ns=$(journalctl -b -u tailscaled --no-pager 2>/dev/null | grep 'dns: Resolvercfg' | tail -n1 |
+            sed -n 's/.*Routes:{\.:\[\([^]]*\)\].*/\1/p')
+    fi
+    printf '%s' "$ns"
+}
+
+upstream_uses_warp_proxy() {
+    local ns
+    ns=$(ts_nameservers)
+    printf '%s\n' "$ns" | grep -Eq '(^| )127\.0\.2\.[23]( |$)'
+}
+
+rule_5205_ok() { ip rule show 2>/dev/null | grep -q '5205:.*fwmark 0x80000'; }
+
+ensure_rule() {
+    rule_5205_ok && return 0
+    local disp=/etc/NetworkManager/dispatcher.d/90-tailscale-warp-route
+    if [ -x "$disp" ]; then
+        "$disp" CloudflareWARP up >/dev/null 2>&1 || true
+    fi
+    if ! rule_5205_ok; then
+        local table
+        table=$(ip rule show 2>/dev/null |
+            sed -n 's/.*not from all fwmark 0x100cf lookup \([0-9][0-9]*\).*/\1/p' | head -n1)
+        [ -n "$table" ] || table=65743
+        ip rule del fwmark 0x80000/0xff0000 lookup "$table" priority 5205 2>/dev/null || true
+        ip rule add fwmark 0x80000/0xff0000 lookup "$table" priority 5205 2>/dev/null || true
+    fi
+    rule_5205_ok
+}
+
+# Reescreve /etc/resolv.conf no formato do NetworkManager (DNS direto da LAN).
+# O tailscaled detecta a mudança, relê o arquivo e troca o upstream de
+# 127.0.2.2/2.3 para o DNS da LAN — foi exatamente o que o NM fez em 21/12
+# às 14:19 e 18:30, curando o DNS sem reiniciar o tailscaled.
+rewrite_nm_resolv() {
+    local dns domain content
+    dns=$(detect_lan_dns)
+    domain=$(nmcli -g IP4.DOMAIN device show "$(iface)" 2>/dev/null | tr ',' ' ' | tr -s ' ' | sed 's/^ //;s/ $//')
+    content="# Generated by NetworkManager"$'\n'
+    [ -n "$domain" ] && content+="search $domain"$'\n'
+    content+="nameserver $dns"$'\n'
+    printf '%s' "$content" > /etc/resolv.conf
+}
+
+# uso: heal_dns_upstream [0|1]  (1 = força a reescrita mesmo se já estiver no DNS da LAN)
+heal_dns_upstream() {
+    local force="${1:-0}"
+    need_root || { log "heal_dns_upstream requer root"; return 1; }
+    local i
+    for i in 1 2 3; do
+        if [ "$force" = 0 ] && ! upstream_uses_warp_proxy; then
+            return 0
+        fi
+        log "DNS do Tailscale: forçando upstream para o DNS da LAN ($(detect_lan_dns)); atual=${D_TS_NS:-$(ts_nameservers)}"
+        rewrite_nm_resolv
+        sleep 2
+        if ! upstream_uses_warp_proxy; then
+            return 0
+        fi
+    done
+    log "ERRO: Tailscale continuou apontando para o proxy DNS do WARP ($(ts_nameservers))"
+    return 1
+}
+
+start_warp_connect() {
+    timeout 10 warp-cli --accept-tos connect >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 1 "$WARP_CONNECT_WAIT"); do
+        [ "$(warp_status)" = "Connected" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+heal_warp() {
+    log "WARP fora do ar (status=$(warp_status)${D_WARP_REASON:+ reason=$D_WARP_REASON}); tentando reconectar"
+    if have systemctl && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+        systemctl start warp-svc >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    ensure_rule >/dev/null 2>&1 || true
+    if start_warp_connect; then
+        log "WARP reconectado"
+        return 0
+    fi
+    log "WARP não conectou em ${WARP_CONNECT_WAIT}s; reiniciando warp-svc"
+    timeout 10 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+    systemctl restart warp-svc >/dev/null 2>&1 || true
+    local i
+    for i in $(seq 1 15); do
+        systemctl is-active --quiet warp-svc 2>/dev/null && break
+        sleep 1
+    done
+    sleep 2
+    if start_warp_connect; then
+        log "WARP reconectado após restart do warp-svc"
+        return 0
+    fi
+    log "ERRO: WARP continua sem conectar (status=$(warp_status))"
+    return 1
+}
+
+# Diagnóstico preenche as variáveis D_*.
+diagnose() {
+    D_WARP_STATUS=$(warp_status)
+    D_WARP_REASON=$(warp_reason)
+    D_TS_ACTIVE=0
+    ts_service_active && D_TS_ACTIVE=1
+    D_TS_STATE=$(ts_backend_state)
+    D_TS_NS=$(ts_nameservers)
+    D_UPSTREAM_WARP=0
+    printf '%s\n' "$D_TS_NS" | grep -Eq '(^| )127\.0\.2\.[23]( |$)' && D_UPSTREAM_WARP=1
+    D_LAN_DNS=$(detect_lan_dns)
+    D_LAN_DNS_OK=0
+    lan_dns_works && D_LAN_DNS_OK=1
+    D_GW_OK=0
+    gateway_ping && D_GW_OK=1
+    D_LAN_REACHABLE=0
+    { [ "$D_LAN_DNS_OK" = 1 ] || [ "$D_GW_OK" = 1 ]; } && D_LAN_REACHABLE=1
+    D_SYS_DNS_OK=0
+    system_dns_works && D_SYS_DNS_OK=1
+    D_TAILNET_DNS_OK=0
+    tailnet_dns_works && D_TAILNET_DNS_OK=1
+    D_ISSUE=""
+    D_REASON=""
+
+    if [ "$D_SYS_DNS_OK" = 0 ]; then
+        if [ "$D_LAN_REACHABLE" = 0 ]; then
+            D_ISSUE="rede"
+            D_REASON="DNS do sistema falha e a LAN (gateway/DNS $D_LAN_DNS) não responde; possível queda externa/IFTO"
+        else
+            D_ISSUE="dns"
+            if [ "$D_UPSTREAM_WARP" = 1 ]; then
+                D_REASON="DNS do sistema falha com o Tailscale apontando para o proxy DNS do WARP (${D_TS_NS:-?}); deadlock WARP+Tailscale"
+            elif [ "$D_LAN_DNS_OK" = 1 ]; then
+                D_REASON="DNS do sistema falha, mas o DNS direto da LAN ($D_LAN_DNS) responde; forwarder do Tailscale/deadlock"
+            else
+                D_REASON="DNS do sistema falha; LAN acessível mas DNS direto ($D_LAN_DNS) não responde"
+            fi
+        fi
+    elif [ "$D_TAILNET_DNS_OK" = 0 ] && [ "$D_TS_ACTIVE" = 1 ] && [ "$D_TS_STATE" = "Running" ]; then
+        D_ISSUE="tailnet-dns"
+        D_REASON="DNS público OK, mas nomes do tailnet não resolvem (MagicDNS)"
+    fi
+
+    if [ -z "$D_ISSUE" ] && [ "$D_TS_ACTIVE" = 0 ] && have tailscale; then
+        D_ISSUE="tailscale"
+        D_REASON="serviço tailscaled inativo"
+    fi
+
+    if [ -z "$D_ISSUE" ] && [ "$D_LAN_REACHABLE" = 1 ] && have warp-cli &&
+        [ -n "$D_WARP_STATUS" ] && [ "$D_WARP_STATUS" != "Connected" ]; then
+        # WARP desconectado manualmente com DNS saudável pelo DNS da LAN não é
+        # incidente; não lutar contra um `warp-cli disconnect` intencional.
+        if [ "$D_WARP_STATUS" = "Disconnected" ] && [ "$D_UPSTREAM_WARP" = 0 ] && [ "$D_SYS_DNS_OK" = 1 ]; then
+            :
+        else
+            D_ISSUE="warp"
+            D_REASON="WARP não está conectado (status=$D_WARP_STATUS${D_WARP_REASON:+, reason=$D_WARP_REASON})"
+        fi
+    fi
+}
+
+print_diag() {
+    printf '%-18s: %s\n' "warp" "$D_WARP_STATUS${D_WARP_REASON:+ ($D_WARP_REASON)}"
+    if [ "$D_TS_ACTIVE" = 1 ]; then
+        printf '%-18s: %s\n' "tailscale" "ativo (backend=${D_TS_STATE:-?})"
+    else
+        printf '%-18s: %s\n' "tailscale" "inativo"
+    fi
+    if [ -z "$D_TS_NS" ]; then
+        printf '%-18s: %s\n' "tailscale DNS" "desconhecido (rode com sudo para inspecionar)"
+    elif [ "$D_UPSTREAM_WARP" = 1 ]; then
+        printf '%-18s: %s  [ATENÇÃO: proxy DNS do WARP]\n' "tailscale DNS" "$D_TS_NS"
+    else
+        printf '%-18s: %s\n' "tailscale DNS" "$D_TS_NS"
+    fi
+    printf '%-18s: %s\n' "DNS LAN ($D_LAN_DNS)" "$([ "$D_LAN_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
+    printf '%-18s: %s\n' "DNS público" "$([ "$D_SYS_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
+    printf '%-18s: %s\n' "DNS tailnet" "$([ "$D_TAILNET_DNS_OK" = 1 ] && echo OK || echo FALHOU)"
+    printf '%-18s: %s\n' "gateway" "$([ "$D_GW_OK" = 1 ] && echo OK || echo FALHOU)"
+    if [ -z "$D_ISSUE" ]; then
+        printf '%-18s: SAUDÁVEL\n' "diagnóstico"
+    else
+        printf '%-18s: %s — %s\n' "diagnóstico" "$D_ISSUE" "$D_REASON"
+    fi
+}
+
+# Executa o ciclo completo de reparo. Serve tanto ao daemon quanto ao `repair`.
+heal_incident() {
+    local reason="$1"
+    if ! need_root; then
+        log "reparo requer root (use: sudo tailscale-warp-watchdog fix)"
+        return 1
+    fi
+    log "iniciando reparo: $reason"
+
+    if have systemctl && ! ts_service_active; then
+        log "tailscaled inativo; iniciando serviço"
+        systemctl start tailscaled >/dev/null 2>&1 || true
+        sleep 2
+    fi
+    local ts_state
+    ts_state=$(ts_backend_state)
+    if [ -n "$ts_state" ] && [ "$ts_state" != "Running" ]; then
+        log "atenção: Tailscale backend=$ts_state (não tento login automático)"
+    fi
+
+    # 1) Rompe o deadlock: se o upstream do Tailscale é o proxy do WARP (ou o
+    # DNS do sistema está quebrado), força o tailscaled a usar o DNS da LAN.
+    if ! system_dns_works || upstream_uses_warp_proxy; then
+        heal_dns_upstream || true
+        sleep 1
+    fi
+
+    # 2) Reconecta o WARP se necessário.
+    if [ "$(warp_status)" != "Connected" ] && have warp-cli; then
+        heal_warp || true
+    fi
+
+    # 3) Após reconectar, o WARP pode reescrever /etc/resolv.conf para
+    # 127.0.2.2/2.3 e o Tailscale voltar a adotar o proxy; desfaz de novo.
+    if upstream_uses_warp_proxy; then
+        heal_dns_upstream || true
+    fi
+
+    # 4) Garante a regra de rota do tailscaled marcado pelo WARP e o accept-dns.
+    ensure_rule || log "atenção: regra 5205 ausente"
+    ts_service_active && timeout 10 tailscale set --accept-dns=true >/dev/null 2>&1 || true
+    if ! tailnet_dns_works; then
+        timeout 10 tailscale debug restun >/dev/null 2>&1 || true
+    fi
+    sleep 1
+
+    # 5) Verificação final.
+    local final_warp=FAIL final_dns=FAIL final_tailnet=FAIL final_up
+    [ "$(warp_status)" = "Connected" ] && final_warp=OK
+    system_dns_works && final_dns=OK
+    tailnet_dns_works && final_tailnet=OK
+    final_up=$(ts_nameservers)
+    if [ "$final_dns" = OK ] && [ "$final_warp" = OK ] && [ "$final_tailnet" = OK ]; then
+        log "RECUPERADO: WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?}"
+        return 0
+    else
+        log "FALHOU reparo: WARP=$final_warp DNS=$final_dns tailnet=$final_tailnet upstream=${final_up:-?}"
+        return 1
+    fi
+}
+
+cmd_check() {
+    diagnose
+    print_diag
+    [ -z "$D_ISSUE" ] && return 0
+    [ "$D_ISSUE" = "rede" ] && return 2
+    return 1
+}
+
+cmd_fix() {
+    diagnose
+    print_diag
+    if [ -z "$D_ISSUE" ]; then
+        log "nada a fazer: sistema saudável"
+        return 0
+    fi
+    if [ "$D_ISSUE" = "rede" ]; then
+        log "não vou reparar: LAN/rede externa indisponível"
+        return 2
+    fi
+    need_root || { log "fix requer root (use: sudo tailscale-warp-watchdog fix)"; return 1; }
+    heal_incident "$D_REASON"
+}
+
+cmd_repair() {
+    need_root || { log "repair requer root (use: sudo tailscale-warp-watchdog repair)"; return 1; }
+    heal_incident "reparo manual solicitado"
+}
+
+cmd_heal_dns() {
+    need_root || { log "heal-dns requer root (use: sudo tailscale-warp-watchdog heal-dns)"; return 1; }
+    log "heal-dns: upstream antes: $(ts_nameservers)"
+    heal_dns_upstream 1 || true
+    sleep 1
+    log "heal-dns: upstream depois: $(ts_nameservers) | DNS público: $(system_dns_works && echo OK || echo FALHOU)"
+}
+
+run_daemon() {
+    log "tailscale-warp-watchdog iniciado (intervalo=${INTERVAL}s, threshold=${BAD_THRESHOLD}, cooldown=${RETRY_COOLDOWN}s)"
+    local bad=0 was_issue=0 last_heal=0 cooldown=0 external_logged=0 missing_logged=0 now
+    while true; do
+        if ! have warp-cli && ! have tailscale; then
+            if [ "$missing_logged" = 0 ]; then
+                log "warp-cli e tailscale ausentes; watchdog em espera"
+                missing_logged=1
+            fi
+            sleep 300
+            continue
+        fi
+        missing_logged=0
+
+        diagnose
+
+        if [ -z "$D_ISSUE" ]; then
+            if [ "$was_issue" = 1 ]; then
+                log "normalizado: WARP=$D_WARP_STATUS DNS=$D_SYS_DNS_OK upstream=${D_TS_NS:-?}"
+            fi
+            if [ "$bad" -gt 0 ] && [ "$was_issue" = 0 ]; then
+                log "suspeita desapareceu sem reparo (transitório)"
+            fi
+            bad=0
+            was_issue=0
+            last_heal=0
+            cooldown=0
+            external_logged=0
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        if [ "$D_ISSUE" = "rede" ]; then
+            if [ "$external_logged" = 0 ]; then
+                log "rede externa/LAN indisponível: $D_REASON (aguardando; não vou mexer no WARP)"
+                external_logged=1
+            fi
+            was_issue=0
+            bad=0
+            sleep "$INTERVAL"
+            continue
+        fi
+        external_logged=0
+
+        bad=$((bad + 1))
+        if [ "$bad" -eq 1 ] || [ "$bad" -eq "$BAD_THRESHOLD" ]; then
+            log "suspeita ($bad/$BAD_THRESHOLD): $D_REASON"
+        fi
+
+        now=$(date +%s)
+        if [ "$bad" -ge "$BAD_THRESHOLD" ] && { [ "$last_heal" -eq 0 ] || [ $((now - last_heal)) -ge "$cooldown" ]; }; then
+            was_issue=1
+            if heal_incident "$D_REASON"; then
+                bad=0
+                was_issue=0
+                last_heal=0
+                cooldown=0
+            else
+                last_heal=$now
+                if [ "$cooldown" -eq 0 ]; then
+                    cooldown=$RETRY_COOLDOWN
+                else
+                    cooldown=$((cooldown * 2))
+                    [ "$cooldown" -le 300 ] || cooldown=300
+                fi
+                log "próxima tentativa de reparo em ${cooldown}s"
+            fi
+        fi
+        sleep "$INTERVAL"
+    done
+}
+
+usage() {
+    cat <<'EOF'
+Uso: tailscale-warp-watchdog <modo>
+
+  daemon    Monitora continuamente e repara automaticamente (systemd).
+  check     Mostra o diagnóstico. Exit: 0 saudável, 1 incidente, 2 sem rede externa.
+  fix       Diagnostica e repara se houver incidente (requer root).
+  repair    Força um ciclo completo de reparo (requer root).
+  heal-dns  Força o Tailscale a usar o DNS da LAN (requer root).
+
+Serviço: systemctl status tailscale-warp-watchdog
+Logs:    journalctl -u tailscale-warp-watchdog -f
+Doc:     docs/tailscale-cloudflare-warp.md (§10 e §11)
+EOF
+}
+
+case "${1:-daemon}" in
+    daemon)   run_daemon ;;
+    check|status) cmd_check ;;
+    fix)      cmd_fix ;;
+    repair)   cmd_repair ;;
+    heal-dns) cmd_heal_dns ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 64 ;;
+esac
