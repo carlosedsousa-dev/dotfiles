@@ -59,10 +59,5 @@ export PATH="$HOME/.cache/.bun/bin:$HOME/.opencode/bin:$HOME/.local/share/mise/b
 export ZYPP_PCK_PRELOAD=1
 export ZYPP_SINGLE_RPMTRANS=1
 
-# Atuin precisa estar no PATH depois que o mise adiciona seus shims.
-if command -v atuin >/dev/null 2>&1; then
-    eval "$(atuin init zsh)"
-fi
-
 # Secrets (gerado pelo chezmoi a partir de ~/.config/chezmoi/chezmoi.toml)
 [[ -f ~/.config/env/secrets.env ]] && source ~/.config/env/secrets.env
