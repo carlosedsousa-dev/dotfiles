@@ -9,6 +9,21 @@
 
 shell = "zsh"
 
+# Template custom para o fast-syntax-highlighting.
+#
+# O plugin localiza os arquivos auxiliares (`fast-highlight`,
+# `fast-string-highlight`) via `${0:h}`, e o `$0` de um arquivo carregado por
+# `source` aponta para o arquivo chamador — o .zshrc — e nao para o plugin.
+# Sem isso, os auxiliares nunca sao carregados e o realce de sintaxe fica
+# inerte (nada e colorido enquanto se digita).
+#
+# `ZERO` e a variavel padrao do Zsh Plugin Standard para a localizacao de
+# plugins; o template abaixo a define apontando para o proprio .plugin.zsh,
+# que e o que o plugin espera. O `{{ dir }}` e o diretorio do plugin e
+# `{{ name }}` o nome do plugin, entao o path final fica correto.
+[templates]
+source_plugin = 'ZERO="{{ dir }}/{{ name }}.plugin.zsh" source "{{ dir }}/{{ name }}.plugin.zsh"'
+
 [plugins]
     # Completions: apenas adiciona ao fpath, nao faz source.
     [plugins.completions]
@@ -26,7 +41,10 @@ shell = "zsh"
     rev = "85919cd"
     use = ["zsh-autosuggestions.zsh"]
 
+    # Carregado com `source_plugin` (ver [templates] acima) em vez do
+    # template `source` padrao, para o plugin achar seus arquivos auxiliares.
     [plugins.fast-syntax-highlighting]
     github = "zdharma-continuum/fast-syntax-highlighting"
     rev = "4672ad5"
     use = ["fast-syntax-highlighting.plugin.zsh"]
+    apply = ["source_plugin"]
