@@ -5,16 +5,12 @@ setopt INTERACTIVE_COMMENTS
 
 fpath=(~/.zsh/completions $fpath)
 
-_antidote_dir=${ZDOTDIR:-$HOME}/.antidote
-_antidote_plugins_txt=${ZDOTDIR:-$HOME}/.zsh_plugins.txt
-_antidote_static=${ZDOTDIR:-$HOME}/.zsh_plugins.zsh
-
-if [[ ! -f $_antidote_static || $_antidote_plugins_txt -nt $_antidote_static ]]; then
-    source $_antidote_dir/antidote.zsh
-    antidote bundle < $_antidote_plugins_txt > $_antidote_static
-    zcompile $_antidote_static
+# Plugins zsh via Sheldon (TOML declarativo com rev fixado).
+# Substitui o antidote: o bundle estatico era recompilado a cada mudanca de
+# plugin e clonava `master` sem fixar versao.
+if command -v sheldon >/dev/null 2>&1; then
+    eval "$(sheldon source)"
 fi
-source $_antidote_static
 
 autoload -Uz compinit
 compinit_lazy() {
@@ -61,3 +57,9 @@ export ZYPP_SINGLE_RPMTRANS=1
 
 # Secrets (gerado pelo chezmoi a partir de ~/.config/chezmoi/chezmoi.toml)
 [[ -f ~/.config/env/secrets.env ]] && source ~/.config/env/secrets.env
+
+# Prompt: starship (substitui o pure). Precisa vir depois dos plugins, porque
+# o fast-syntax-highlighting sobrescreve widgets do ZLE.
+if command -v starship >/dev/null 2>&1; then
+    eval "$(starship init zsh)"
+fi

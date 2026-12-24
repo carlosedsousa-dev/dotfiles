@@ -32,4 +32,13 @@ alias szsh='source ~/.zshrc'
 alias ls="eza"
 
 # Terminal Kitty
-alias ssh="kitty +kitten ssh"   
+# Funcao em vez de alias: o alias `ssh` nao e expandido em contexto nao
+# interativo (scp, sftp, git, scripts), onde abrir um terminal grafico
+# quebraria o fluxo. A funcao so age no shell interativo.
+ssh() {
+    if [[ -o interactive ]]; then
+        command kitty +kitten ssh "$@"
+    else
+        command ssh "$@"
+    fi
+}   

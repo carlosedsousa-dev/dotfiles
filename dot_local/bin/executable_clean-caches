@@ -1,0 +1,22 @@
+#!/bin/bash
+
+# Limpeza de caches: uv, mise e TMPDIR acumulam gigabytes.
+# Executado semanalmente pelo timer clean-caches.service.
+
+set -u
+
+echo "Limpando cache do uv..."
+# `uv cache prune` so remove entradas sem referencia; o cache grows por
+# entradas ainda "usadas" e chega a varios GB. `clean` zera tudo.
+uv cache clean 2>/dev/null || true
+
+echo "Removendo versoes antigas do mise..."
+mise prune --yes 2>/dev/null || true
+
+echo "Limpando TMPDIR..."
+TMP_ROOT="${TMPDIR:-$HOME/.cache/tmp}"
+if [ -d "$TMP_ROOT" ]; then
+    find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+fi
+
+echo "Limpeza concluida."

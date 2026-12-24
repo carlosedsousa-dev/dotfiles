@@ -1,0 +1,6 @@
+[Unit]
+Description=Limpeza periodica de caches (uv, mise, TMPDIR)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/clean-caches

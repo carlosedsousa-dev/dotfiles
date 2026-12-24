@@ -1,0 +1,37 @@
+# Prompt do starship. Formato de uma linha, com os simbolos do OpenMono Nerd.
+# A fonte monospace com os glifos e a OpenMono Nerd (ver dot_config/kitty).
+
+format = """
+$directory\
+$git_branch\
+$git_status\
+$line_break\
+$character"""
+
+add_newline = false
+command_timeout = 500
+
+[character]
+success_symbol = "❯"
+error_symbol = "❯"
+vicmd_symbol = "❯"
+
+[directory]
+style = "bold blue"
+format = "[$path]($style) "
+truncation_length = 3
+truncate_to_repo = true
+
+[git_branch]
+format = "[$symbol($branch)]($style) "
+symbol = " "
+style = "bold magenta"
+
+[git_status]
+format = "[$all_status$ahead_behind]($style) "
+style = "bold yellow"
+conflicted = "✖ "
+ahead = "⇡"
+behind = "⇣"
+diverged = "⇕"
+up_to_date = ""

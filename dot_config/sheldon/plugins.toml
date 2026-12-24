@@ -1,0 +1,32 @@
+# Gerenciador de plugins zsh (substitui o antidote).
+#
+# TOML declarativo com `rev` fixado por plugin: o `chezmoi apply` numa maquina
+# nova instala exatamente os mesmos commits, sem depender do estado do `master`.
+#
+# Ordem de loading: `fast-syntax-highlighting` por ultimo, porque ele
+# sobrescreve widgets do ZLE e precisa rodar depois de qualquer outro
+# plugin que use zle (autosuggestions).
+
+shell = "zsh"
+
+[plugins]
+    # Completions: apenas adiciona ao fpath, nao faz source.
+    [plugins.completions]
+    github = "zsh-users/zsh-completions"
+    rev = "8052f27"
+    apply = ["fpath"]
+
+    [plugins.history-substring-search]
+    github = "zsh-users/zsh-history-substring-search"
+    rev = "a0bdb0d"
+    use = ["zsh-history-substring-search.zsh"]
+
+    [plugins.autosuggestions]
+    github = "zsh-users/zsh-autosuggestions"
+    rev = "85919cd"
+    use = ["zsh-autosuggestions.zsh"]
+
+    [plugins.fast-syntax-highlighting]
+    github = "zdharma-continuum/fast-syntax-highlighting"
+    rev = "4672ad5"
+    use = ["fast-syntax-highlighting.plugin.zsh"]

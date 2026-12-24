@@ -1,0 +1,12 @@
+# Backups e artefatos do chezmoi.
+*.bak
+*.orig
+*.rej
+
+# Arquivos de lock que nao devem ser versionados.
+# O lockfile do sheldon contem caminhos absolutos: o determinismo vem do
+# campo `rev` em dot_config/sheldon/plugins.toml, que e portavel.
+
+# Secrets: nunca versionados.
+*.env
+!dot_config/env/private_empty_secrets.env.tmpl

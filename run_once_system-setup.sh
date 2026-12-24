@@ -19,22 +19,38 @@ else
     echo "Flatpak não encontrado, ignorando overrides."
 fi
 
-# --- xdg-terminal-exec: wrapper para kitty ---
-TERMINAL_BIN="/usr/local/bin/xdg-terminal-exec"
-if [ ! -f "$TERMINAL_BIN" ]; then
-    echo "Instalando xdg-terminal-exec (kitty)..."
-    sudo tee "$TERMINAL_BIN" > /dev/null <<'WRAPPER'
-#!/bin/bash
-[ "$1" = "--" ] && shift
-DIR="${1:-.}"
-shift 2>/dev/null
-[ -d "$DIR" ] && DIR="$(cd "$DIR" && pwd)"
-exec kitty --directory "$DIR" "$@"
-WRAPPER
-    sudo chmod +x "$TERMINAL_BIN"
-    echo "xdg-terminal-exec instalado."
-else
-    echo "xdg-terminal-exec já existe, ignorando."
+# --- xdg-terminal-exec: utilitario oficial da spec XDG ---
+# Substitui o wrapper proprio: o script antigo tratava o 1o argumento como
+# diretorio de trabalho, quebrando `xdg-terminal-exec -- <comando> <args>`.
+# O pacote oficial le ~/.config/xdg-terminals.list e os desktop entries
+# (kitty.desktop ja traz X-TerminalArgExec=--), escolhendo o terminal sozinho.
+if ! command -v xdg-terminal-exec &>/dev/null; then
+    echo "Instalando xdg-terminal-exec..."
+    if command -v zypper &>/dev/null; then
+        sudo zypper install -y xdg-terminal-exec
+    elif command -v dnf &>/dev/null; then
+        sudo dnf install -y xdg-terminal-exec
+    elif command -v apt-get &>/dev/null; then
+        sudo apt-get install -y xdg-terminal-exec
+    fi
+fi
+
+# Remove o wrapper antigo em /usr/local/bin: ele tem precedencia sobre o
+# /usr/bin do pacote oficial e trata o 1o argumento como diretorio, quebrando
+# `xdg-terminal-exec -- <comando> <args>`.
+if [ -f "/usr/local/bin/xdg-terminal-exec" ]; then
+    echo "Removendo wrapper antigo de xdg-terminal-exec..."
+    sudo rm -f "/usr/local/bin/xdg-terminal-exec"
+fi
+
+# O kitty e o terminal preferido: a lista de terminais e lida em ordem de
+# preferencia pelo xdg-terminal-exec.
+XDG_TERMINALS_LIST="$HOME/.config/xdg-terminals.list"
+if [ ! -f "$XDG_TERMINALS_LIST" ]; then
+    echo "Definindo kitty como terminal padrao..."
+    mkdir -p "$(dirname "$XDG_TERMINALS_LIST")"
+    printf 'kitty.desktop\n' > "$XDG_TERMINALS_LIST"
+    echo "Terminal padrao definido."
 fi
 
 # --- Cinnamon: aponta terminal para xdg-terminal-exec ---

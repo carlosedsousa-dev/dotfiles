@@ -1,7 +1,15 @@
 #!/bin/sh
+# Aplica as configuracoes SSH comuns a todas as maquinas.
+#
+# O `sshcommand` global do git fica fora daqui de proposito: ele apontava
+# para ~/.ssh/id_ed25519 fixo, o que quebra em maquinas com outra chave.
+# Quem usa o git por SSH configura o `core.sshCommand` localmente.
+
 tmpfile=$(mktemp)
 trap 'rm -f "$tmpfile"' EXIT
 cat > "$tmpfile"
+
+# AddKeysToAgent: ssh-add automatico no agente do sistema.
 if ! grep -q "^AddKeysToAgent yes" "$tmpfile"; then
     { echo "AddKeysToAgent yes"; cat "$tmpfile"; }
 else

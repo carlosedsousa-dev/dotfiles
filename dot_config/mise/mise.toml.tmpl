@@ -25,6 +25,8 @@ gh = "latest"
 {{- if .mise.rust }}
 rust = {{ .mise.rust_channel | quote }}
 {{- end }}
+starship = "latest"
+sheldon = "latest"
 
 {{- if .mise.android }}
 [plugins]
@@ -33,6 +35,9 @@ rust = {{ .mise.rust_channel | quote }}
 
 [settings]
 experimental = true
-minimum_release_age = "0s"
+# Janela de carência: evita que um release recém-publicado (ou comprometido)
+# seja instalado automaticamente. 6h é o mínimo aceito pelo mise para
+# ferramentas sem histórico de release.
+minimum_release_age = "6h"
 minimum_release_age_excludes = ["android:*"]
 auto_update = true

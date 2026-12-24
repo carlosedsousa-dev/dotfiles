@@ -1,7 +1,6 @@
 #!/bin/bash
 
 CHEZMOI_SOURCE_DIR="${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}"
-ANTIDOTE_DIR="${ZDOTDIR:-$HOME}/.antidote"
 ZSH_COMPLETIONS_DIR="$HOME/.zsh/completions"
 
 # Configuração de Listas (Modularidade)
@@ -109,14 +108,49 @@ if command -v mise &> /dev/null; then
     mise completion zsh > "$ZSH_COMPLETIONS_DIR/_mise"
 fi
 
-# Antidote (Gerenciador de Plugins Zsh)
-if [ ! -d "$ANTIDOTE_DIR" ]; then
-    echo "Instalando Antidote..."
-    git clone --depth=1 https://github.com/mattmc3/antidote.git "$ANTIDOTE_DIR"
+# Antidote substituido pelo Sheldon (gerenciador de plugins zsh).
+# O Sheldon e instalado via mise (ver mise.toml.tmpl), nao aqui.
+
+# Fonte monospace com glifos Nerd (usada pelo kitty e pelo prompt do starship).
+OPENMONO_NERD_VERSION="1.002"
+OPENMONO_NERD_URL="https://github.com/anomalyco/openmono/releases/download/v${OPENMONO_NERD_VERSION}/OpenMonoNerd-${OPENMONO_NERD_VERSION}.zip"
+FONTS_DIR="$HOME/.local/share/fonts/OpenMonoNerd"
+
+if [ ! -d "$FONTS_DIR" ]; then
+    echo "Instalando OpenMono Nerd (fonte monospace)..."
+    tmpdir=$(mktemp -d)
+    if curl -fsSL "$OPENMONO_NERD_URL" -o "$tmpdir/font.zip"; then
+        unzip -qo "$tmpdir/font.zip" -d "$tmpdir"
+        mkdir -p "$FONTS_DIR"
+        cp "$tmpdir"/OpenMonoNerd-*/ttf/*.ttf "$FONTS_DIR"/ 2>/dev/null
+        fc-cache -f "$HOME/.local/share/fonts" >/dev/null 2>&1
+        echo "OpenMono Nerd instalada."
+    else
+        echo "Falha ao baixar OpenMono Nerd (continuando sem ela)."
+    fi
+    rm -rf "$tmpdir"
+else
+    echo "OpenMono Nerd ja instalada."
+fi
+
+# Instalação de Ferramentas via Mise (conforme mise.toml)
+# Precisa vir antes do `chezmoi apply`: o starship e o sheldon sao binarios
+# do mise, e o .zshrc depende deles para carregar prompt e plugins.
+echo "Provisionando ferramentas globais via Mise..."
+if ! mise install -y; then
+    echo "Erro de verificação detectado. Tentando self-update..."
+    mise self-update && mise install -y
 fi
 
 echo "Aplicando dotfiles via Chezmoi..."
 chezmoi apply
+
+# Gera o lockfile do Sheldon com os commits fixados no plugins.toml, para que
+# os plugins sejam baixados na versao exata.
+if command -v sheldon &> /dev/null; then
+    echo "Fixando plugins do Sheldon..."
+    sheldon lock >/dev/null 2>&1 || echo "Aviso: sheldon lock falhou (revendo depois)."
+fi
 
 # Configuração do GNOME Keyring SSH
 echo "Configurando GNOME Keyring SSH..."
@@ -125,13 +159,6 @@ if command -v systemctl &>/dev/null; then
     if systemctl --user is-enabled gnome-keyring-daemon.service &>/dev/null; then
         systemctl --user start gnome-keyring-daemon.service 2>/dev/null && echo "gnome-keyring-daemon iniciado"
     fi
-fi
-
-# Instalação de Ferramentas via Mise (conforme mise.toml)
-echo "Provisionando ferramentas globais via Mise..."
-if ! mise install -y; then
-    echo "Erro de verificação detectado. Tentando self-update..."
-    mise self-update && mise install -y
 fi
 
 # Troca de Shell para Zsh
