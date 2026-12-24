@@ -1,5 +1,10 @@
-# Prompt do starship. Formato de uma linha, com os simbolos do OpenMono Nerd.
+# Prompt do starship. Cabecalho em uma linha (pasta, branch, status) e o
+# cursor em outra, para o prompt nao ocupar meia tela.
 # A fonte monospace com os glifos e a OpenMono Nerd (ver dot_config/kitty).
+#
+# O colorimento verde/vermelho do comando digitado vem do
+# fast-syntax-highlighting (command=fg=green, unknown-token=fg=red,bold),
+# que roda como plugin do zsh e coloriza o buffer em tempo real.
 
 format = """
 $directory\
@@ -8,7 +13,7 @@ $git_status\
 $line_break\
 $character"""
 
-add_newline = false
+add_newline = true
 command_timeout = 500
 
 [character]
@@ -30,8 +35,9 @@ style = "bold magenta"
 [git_status]
 format = "[$all_status$ahead_behind]($style) "
 style = "bold yellow"
-conflicted = "✖ "
-ahead = "⇡"
-behind = "⇣"
-diverged = "⇕"
+# Glifos do OpenMono Nerd: diamante cheio = conflito, seta = ahead/behind.
+conflicted = " "
+ahead = ""
+behind = ""
+diverged = ""
 up_to_date = ""
