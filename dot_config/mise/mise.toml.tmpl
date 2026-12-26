@@ -11,15 +11,13 @@ claude = { version = "latest", auto_update = "1h" }
 java = {{ .mise.java_version | quote }}
 {{- end }}
 {{- if .mise.android }}
-"android:sdk" = "latest"
-"android:platform-tools" = "latest"
-"android:build-tools" = "latest"
-"android:emulator" = "latest"
-"android:cmdline-tools" = "latest"
-"android:system-image" = "36.1"
+"android:sdk" = { version = "36", system_image = "google_apis" }
 {{- end }}
 {{- if .mise.codex }}
 codex = "latest"
+{{- end }}
+{{- if .mise.antigravity }}
+antigravity-cli = "latest"
 {{- end }}
 gh = "latest"
 {{- if .mise.rust }}
@@ -35,6 +33,9 @@ sheldon = "latest"
 
 [settings]
 experimental = true
+{{- if .mise.android }}
+install_layout = "identity"
+{{- end }}
 # Janela de carência: evita que um release recém-publicado (ou comprometido)
 # seja instalado automaticamente. 6h é o mínimo aceito pelo mise para
 # ferramentas sem histórico de release.
