@@ -1,6 +1,7 @@
 #!/bin/bash
 # Setup único de sistema: flatpak overrides + xdg-terminal-exec + Cinnamon terminal.
 # Executado uma vez pelo chezmoi (run_once).
+set -euo pipefail
 
 # --- Flatpak: overrides globais (GPU, áudio, Wayland) ---
 if command -v flatpak &>/dev/null; then
@@ -27,7 +28,7 @@ fi
 if ! command -v xdg-terminal-exec &>/dev/null; then
     echo "Instalando xdg-terminal-exec..."
     if command -v zypper &>/dev/null; then
-        sudo zypper install -y xdg-terminal-exec
+        sudo zypper --non-interactive install xdg-terminal-exec
     elif command -v dnf &>/dev/null; then
         sudo dnf install -y xdg-terminal-exec
     elif command -v apt-get &>/dev/null; then
@@ -54,14 +55,17 @@ if [ ! -f "$XDG_TERMINALS_LIST" ]; then
 fi
 
 # --- Cinnamon: aponta terminal para xdg-terminal-exec ---
-if command -v gsettings &>/dev/null; then
-    CINNAMON_EXEC=$(gsettings get org.cinnamon.desktop.default-applications.terminal exec 2>/dev/null)
+# So executa se o schema do Cinnamon existir (em niri/sway/etc. o gsettings
+# nao tem esse schema e o comando falharia com mensagem enganosa).
+if command -v gsettings &>/dev/null \
+    && gsettings list-schemas 2>/dev/null | grep -Fx 'org.cinnamon.desktop.default-applications.terminal' >/dev/null; then
+    CINNAMON_EXEC=$(gsettings get org.cinnamon.desktop.default-applications.terminal exec 2>/dev/null || true)
     if [ "$CINNAMON_EXEC" = "'gnome-terminal'" ] || [ "$CINNAMON_EXEC" = "'cinnamon-terminal'" ]; then
         echo "Configurando terminal do Cinnamon para xdg-terminal-exec..."
         gsettings set org.cinnamon.desktop.default-applications.terminal exec 'xdg-terminal-exec'
         gsettings set org.cinnamon.desktop.default-applications.terminal exec-arg '--'
         echo "Terminal do Cinnamon configurado."
     else
-        echo "Terminal do Cinnamon já configurado: $CINNAMON_EXEC"
+        echo "Terminal do Cinnamon já configurado: ${CINNAMON_EXEC:-<vazio>}"
     fi
 fi

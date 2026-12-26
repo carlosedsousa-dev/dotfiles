@@ -1,5 +1,22 @@
 #!/bin/sh
 # checksum: {{ sha256sum (include "dot_config/xdg-desktop-portal/niri-portals.conf") }}
-# Reinicia todos os portals de desktop quando o config muda,
+# Reinicia os portals de desktop instalados quando o config muda,
 # garantindo que FileChooser, ScreenCast, Screenshot e Settings funcionem.
-systemctl --user try-restart xdg-desktop-portal.service xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service || true
+set -eu
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Reinicia os backends primeiro e o portal principal por ultimo.
+# Unidades ausentes (ex.: xdg-desktop-portal-gnome nao instalado) sao ignoradas
+# em vez de gerar "Failed to enqueue jobs: Unit ... not found".
+for unit in \
+    xdg-desktop-portal-gnome.service \
+    xdg-desktop-portal-gtk.service \
+    xdg-desktop-portal.service; do
+    state="$(systemctl --user show -p LoadState --value "$unit" 2>/dev/null || true)"
+    if [ "$state" = "loaded" ]; then
+        systemctl --user try-restart "$unit" || true
+    fi
+done

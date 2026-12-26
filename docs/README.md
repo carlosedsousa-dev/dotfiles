@@ -21,10 +21,10 @@ Um ecossistema automatizado para provisionamento de ambientes Unix-like, focado 
 O `run_once_install.sh` (chezmoi) opera com detecção dinâmica de ambiente e gerenciamento de estado:
 
 1.  **Detecção de PM:** Suporte nativo para `APT` (Debian/Ubuntu), `DNF` (Fedora) e `Zypper` (OpenSUSE).
-2.  **Idempotência:** Antes de cada instalação, o script verifica via `dpkg` ou `rpm` se o pacote já existe, evitando chamadas desnecessárias ao sudo e consumo de banda.
+2.  **Idempotência:** Antes de cada instalação, o script verifica via `dpkg` ou `rpm` se o pacote já existe, evitando chamadas desnecessárias ao sudo e consumo de banda. Inclui `unzip` (extração da fonte), os backends `xdg-desktop-portal-gtk`/`xdg-desktop-portal-gnome` e `gnome-keyring`.
 3.  **Bootstrap Automático:** Instala o `Mise` caso não esteja presente, e a fonte **OpenMono Nerd** (monospace com glifos Nerd, usada pelo kitty e pelo prompt).
-4.  **Aplicação via Chezmoi:** O Chezmoi gerencia os dotfiles, aplicando templates, resolvendo conflitos e garantindo idempotência com `chezmoi apply`.
-5.  **Provisionamento Global:** Após o setup base, o `Mise` provisiona todas as ferramentas definidas no `mise.toml`.
+4.  **Aplicação via Chezmoi:** O `chezmoi init --apply` aplica os dotfiles antes de executar o script. O script **não** chama `chezmoi apply` internamente para evitar deadlock no lock do estado persistente.
+5.  **Provisionamento Global:** Após o setup base, o `Mise` provisiona todas as ferramentas definidas no `mise.toml`; os shims do mise entram no `PATH` do script para permitir `sheldon lock` na mesma execução.
 
 ## 📂 Organização Chezmoi
 
@@ -67,9 +67,14 @@ Variáveis de sessão (Wayland/Qt/GTK/SDL etc.) ficam em `~/.config/environment.
 
 ## 🧰 Scripts Executados pelo Chezmoi
 
-- `run_once_install.sh`: detecta o gerenciador de pacotes, instala pacotes base e o Mise, instala a OpenMono Nerd, aplica os dotfiles e provisiona ferramentas.
-- `run_once_system-setup.sh`: overrides Flatpak globais, `xdg-terminal-exec` (spec XDG oficial) e terminal preferido do Cinnamon.
-- `run_onchange_after_restart-portal.sh.tmpl`: reinicia os portais de desktop quando `niri-portals.conf` muda (checksum no template).
+- `run_once_install.sh`: detecta o gerenciador de pacotes, instala pacotes base e o Mise, instala a OpenMono Nerd, fixa os plugins do Sheldon e provisiona ferramentas.
+- `run_once_system-setup.sh`: overrides Flatpak globais, `xdg-terminal-exec` (spec XDG oficial) e terminal preferido do Cinnamon (apenas se o schema do Cinnamon existir).
+- `run_onchange_after_restart-portal.sh.tmpl`: reinicia apenas os portais de desktop realmente instalados quando `niri-portals.conf` muda (checksum no template).
+
+> **Sobre scripts `run_once_`:** o chezmoi guarda o hash do conteúdo executado;
+> ao alterar o arquivo, ele roda de novo no próximo `chezmoi apply`. Para forçar
+> a reexecução sem alterar o arquivo:
+> `chezmoi state delete-bucket --bucket=scriptState && chezmoi apply`.
 
 ## ⚡ Produtividade (Aliases)
 
@@ -87,8 +92,8 @@ scripts) o alias não seria expandido e abrir um terminal gráfico quebraria o f
 Em sessões `niri`, o `xdg-desktop-portal` encaminha o `FileChooser` pro backend GNOME, que delega pro **Nautilus** (não instalado) → nenhum seletor abre. A correção:
 
 1. `~/.config/xdg-desktop-portal/niri-portals.conf` define `FileChooser=gtk` (backend GTK nativo), mantendo `default=gnome` para screencast/screenshot.
-2. `run_onchange_after_restart-portal.sh` reinicia o portal apenas quando o config muda (via checksum no template).
-3. `run_once_install.sh` instala `xdg-desktop-portal-gtk` (APT/DNF/Zypper) em máquinas novas.
+2. `run_onchange_after_restart-portal.sh` reinicia os portais instalados apenas quando o config muda (via checksum no template); unidades ausentes são ignoradas.
+3. `run_once_install.sh` instala `xdg-desktop-portal-gtk` **e** `xdg-desktop-portal-gnome` (APT/DNF/Zypper) em máquinas novas. Sem o backend GNOME, `ScreenCast`/`Screenshot`/`RemoteDesktop` não funcionam no niri.
 
 ## 🧹 Manutenção
 
