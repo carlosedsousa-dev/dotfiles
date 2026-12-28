@@ -21,7 +21,11 @@ antigravity-cli = "latest"
 {{- end }}
 gh = "latest"
 {{- if .mise.rust }}
-rust = {{ .mise.rust_channel | quote }}
+{{- $rustChannel := .mise.rust_channel }}
+{{- if or (eq $rustChannel "true") (eq $rustChannel "false") }}
+{{- $rustChannel = "stable" }}
+{{- end }}
+rust = {{ $rustChannel | quote }}
 {{- end }}
 starship = "latest"
 sheldon = "latest"
