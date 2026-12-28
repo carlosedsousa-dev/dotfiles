@@ -39,7 +39,14 @@ zle -N expand-or-complete compinit_lazy
 
 for ext_file in ~/.bindkeys.zsh ~/.aliases.zsh; do
     if [[ -f $ext_file ]]; then
-        [[ ! -f ${ext_file}.zwc || $ext_file -nt ${ext_file}.zwc ]] && zcompile $ext_file
+        if [[ ! -f ${ext_file}.zwc || $ext_file -nt ${ext_file}.zwc ]]; then
+            # zcompile direto faz unlink+create do .zwc (444); shells
+            # simultaneos disputam o arquivo e um falha com
+            # "can't write zwc file". Tmp por-PID + rename e atomico.
+            tmp_zwc="${ext_file}.tmp.$$.zwc"
+            zcompile "$tmp_zwc" "$ext_file" 2>/dev/null && mv -f "$tmp_zwc" "${ext_file}.zwc" 2>/dev/null
+            rm -f "$tmp_zwc" 2>/dev/null
+        fi
         source $ext_file
     fi
 done
