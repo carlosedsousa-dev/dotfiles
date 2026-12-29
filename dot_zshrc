@@ -22,20 +22,21 @@ else
     add-zsh-hook precmd load_mise
 fi
 
+# compinit precisa rodar ANTES dos plugins: ele recria os widgets de
+# completion (zle -C ... _main_complete) e destruiria os wrappers do
+# zsh-autosuggestions/fast-syntax-highlighting se rodasse depois (era o
+# bug do compinit_lazy no primeiro Tab).
+autoload -Uz compinit
+[[ -d ~/.local/share/sheldon/repos/github.com/zsh-users/zsh-completions ]] && \
+    fpath=(~/.local/share/sheldon/repos/github.com/zsh-users/zsh-completions $fpath)
+compinit
+
 # Plugins zsh via Sheldon (TOML declarativo com rev fixado).
 # Substitui o antidote: o bundle estatico era recompilado a cada mudanca de
 # plugin e clonava `master` sem fixar versao.
 if command -v sheldon >/dev/null 2>&1; then
     eval "$(sheldon source)"
 fi
-
-autoload -Uz compinit
-compinit_lazy() {
-    unfunction compinit_lazy
-    compinit
-    zle expand-or-complete
-}
-zle -N expand-or-complete compinit_lazy
 
 for ext_file in ~/.bindkeys.zsh ~/.aliases.zsh; do
     if [[ -f $ext_file ]]; then
